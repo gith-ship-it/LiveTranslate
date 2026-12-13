@@ -1347,3 +1347,161 @@ class TestPreReleaseAdversarialRegressions:
         assert "self._last_failed_asr_signature = signature" in main_src
         assert 'force_retry = bool(settings.get("_force_asr_retry"))' in main_src
         assert "self._force_asr_retry = True" in panel_src
+
+    def test_nemo_speech_spawn_disables_batching_and_recovers_from_vulkan_0xc0000409(
+        self, monkeypatch, tmp_path
+    ):
+        import io
+        import asr_process_utils
+
+        assert asr_process_utils.format_exit_code(3221226505) == "3221226505 (0xC0000409)"
+        assert asr_process_utils.format_exit_code(1) == "1"
+
+        fake_oai = MagicMock()
+        fake_oai.models.list.return_value = SimpleNamespace(
+            data=[SimpleNamespace(id="nemotron-3.5", capability="transcription")]
+        )
+        monkeypatch.setattr(asr_nemotron, "make_openai_client", lambda *a, **kw: fake_oai)
+        monkeypatch.setattr(
+            asr_nemotron,
+            "_probe_nemo_speech_server",
+            lambda url, **kw: ":18766" in url,
+        )
+        monkeypatch.setattr(
+            asr_nemotron, "_find_nemo_speech_executable", lambda: str(tmp_path / "nemo-speech.exe")
+        )
+        monkeypatch.setattr(asr_nemotron, "_allocate_free_port", lambda: 18766)
+        monkeypatch.setattr(
+            asr_nemotron, "_attach_windows_kill_on_close_job", lambda proc: None
+        )
+
+        gguf = tmp_path / "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+        gguf.write_bytes(b"g" * 16)
+
+        class _CrashProc:
+            pid = 1001
+            returncode = 3221226505
+
+            def __init__(self, msg: bytes):
+                self.stderr = io.BytesIO(msg)
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        class _LiveProc:
+            pid = 1002
+            returncode = None
+
+            def __init__(self):
+                self.stderr = io.BytesIO(b"[asr] backend=Vulkan0 ready\n")
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        # Case 1: Stage 1 GPU crashes 0xC0000409 -> Stage 2 succeeds with coopmat disabled
+        attempts: list[tuple[list[str], dict[str, str]]] = []
+
+        def fake_popen_stage2(cmd, **kw):
+            attempts.append((list(cmd), dict(kw.get("env") or {})))
+            if len(attempts) == 1:
+                return _CrashProc(b"ggml_vulkan: coopmat fault\n")
+            return _LiveProc()
+
+        monkeypatch.setattr(asr_nemotron.subprocess, "Popen", fake_popen_stage2)
+        eng = asr_nemotron.NemotronASREngine(
+            model_path=str(gguf), device="cuda:0", runtime="nemo-speech"
+        )
+        assert len(attempts) == 2
+        assert "--asr.batching.enabled=false" in attempts[0][0]
+        assert "--asr.batching.state_arena_slots" in attempts[0][0]
+        assert attempts[0][0][attempts[0][0].index("--asr.batching.state_arena_slots") + 1] == "1"
+        assert attempts[1][1].get("GGML_VK_DISABLE_COOPMAT") == "1"
+        assert attempts[1][1].get("GGML_VK_DISABLE_COOPMAT2") == "1"
+        assert eng.device == "cuda:0"
+        eng.close()
+
+        # Case 2: Both GPU stages crash 0xC0000409 -> Stage 3 succeeds on CPU fallback
+        attempts.clear()
+
+        def fake_popen_stage3(cmd, **kw):
+            attempts.append((list(cmd), dict(kw.get("env") or {})))
+            if len(attempts) <= 2:
+                return _CrashProc(b"ggml_vulkan: device lost\n")
+            return _LiveProc()
+
+        monkeypatch.setattr(asr_nemotron.subprocess, "Popen", fake_popen_stage3)
+        eng2 = asr_nemotron.NemotronASREngine(
+            model_path=str(gguf), device="cuda:0", runtime="nemo-speech"
+        )
+        assert len(attempts) == 3
+        assert "--asr.backend.gpu" in attempts[2][0]
+        assert attempts[2][0][attempts[2][0].index("--asr.backend.gpu") + 1] == "-1"
+        assert eng2.device == "cpu"
+        eng2.close()
+
+        # Case 3: All 3 stages fail -> error includes hex code and stderr tail
+        monkeypatch.setattr(
+            asr_nemotron.subprocess,
+            "Popen",
+            lambda cmd, **kw: _CrashProc(b"GGML_ASSERT(foo) failed\n"),
+        )
+        with pytest.raises(RuntimeError, match=r"0xC0000409.*GGML_ASSERT\(foo\) failed"):
+            asr_nemotron.NemotronASREngine(
+                model_path=str(gguf), device="cuda:0", runtime="nemo-speech"
+            )
+
+    def test_process_utils_env_sanitization_and_health_probe_short_circuit(
+        self, monkeypatch
+    ):
+        import asr_process_utils
+
+        sep = asr_process_utils.os.pathsep
+        monkeypatch.setattr(asr_process_utils.os, "name", "nt")
+        monkeypatch.setenv(
+            "PATH",
+            sep.join(
+                [
+                    r"E:\app\.venv\Lib\site-packages\torch\lib",
+                    r"C:\Windows\System32",
+                ]
+            ),
+        )
+        env = asr_process_utils.build_managed_subprocess_env(
+            r"E:\app\models\nemo-speech\bin\nemo-speech.exe",
+            extra_env={"GGML_VK_DISABLE_COOPMAT": "1"},
+        )
+        path_parts = env["PATH"].split(sep)
+        assert not any("torch" in p.lower() for p in path_parts)
+        assert env["GGML_VK_DISABLE_COOPMAT"] == "1"
+
+        # ConnectError on /ready skips remaining probes on the same closed origin
+        calls: list[str] = []
+
+        class _RefusedClient:
+            def get(self, url):
+                calls.append(url)
+                raise httpx.ConnectError("connection refused")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            asr_process_utils, "make_probe_client", lambda **kw: _RefusedClient()
+        )
+        ok = asr_process_utils.probe_server_health(
+            "http://127.0.0.1:8080/v1", paths=("/ready", "/health")
+        )
+        assert ok is False
+        assert calls == ["http://127.0.0.1:8080/ready"]

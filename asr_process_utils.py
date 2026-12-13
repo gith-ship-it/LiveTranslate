@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import collections
 import ctypes
+import io
 import logging
 import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -103,7 +106,8 @@ def server_health_bases(server_url: str) -> list[str]:
 
 def make_probe_client(proxy: str = "none", timeout: float = 2.0) -> httpx.Client:
     """Construct a short-timeout httpx.Client respecting explicit/system/none proxy modes."""
-    timeout_cfg = httpx.Timeout(timeout, connect=min(float(timeout), 2.0))
+    connect_cap = 0.5 if proxy in ("none", "", None) else 2.0
+    timeout_cfg = httpx.Timeout(timeout, connect=min(float(timeout), connect_cap))
     if proxy == "system":
         return httpx.Client(timeout=timeout_cfg)
     if proxy in ("none", "", None):
@@ -119,21 +123,36 @@ def probe_server_health(
 ) -> bool:
     """Probe an HTTP server for a 200 OK response on any candidate health path.
 
-    Loopback targets always bypass proxies (``proxy="none"``).
+    Loopback targets always bypass proxies (``proxy="none"``). Once a TCP
+    connection error proves an origin is unreachable, remaining path/base
+    variants on that same origin are skipped immediately instead of repeating
+    WinSock SYN-retry timeouts.
     """
     bases = server_health_bases(server_url)
     if not bases:
         return False
     effective_proxy = "none" if is_loopback_url(server_url) else proxy
     client = make_probe_client(proxy=effective_proxy, timeout=timeout)
+    unreachable_origins: set[str] = set()
     try:
         for base in bases:
+            parsed = urlsplit(base)
+            origin = f"{parsed.scheme}://{parsed.netloc}".lower()
+            if origin in unreachable_origins:
+                continue
             for endpoint in paths:
                 ep = endpoint if endpoint.startswith("/") else f"/{endpoint}"
                 try:
                     resp = client.get(f"{base}{ep}")
                     if resp.status_code == 200:
                         return True
+                except (
+                    httpx.ConnectError,
+                    httpx.ConnectTimeout,
+                    OSError,
+                ):
+                    unreachable_origins.add(origin)
+                    break
                 except Exception:
                     continue
     finally:
@@ -142,6 +161,126 @@ def probe_server_health(
         except Exception:
             pass
     return False
+
+
+class SubprocessPrematureExit(RuntimeError):
+    """Raised when a managed local server subprocess exits before becoming ready."""
+
+    def __init__(
+        self,
+        message: str,
+        returncode: int | None = None,
+        stderr_tail: str = "",
+    ):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr_tail = stderr_tail
+
+
+def format_exit_code(returncode: int | None) -> str:
+    """Format a subprocess exit code, adding hex notation for Windows NTSTATUS codes."""
+    if returncode is None:
+        return "unknown"
+    try:
+        code = int(returncode)
+    except (TypeError, ValueError):
+        return str(returncode)
+    if code > 0xFFFF:
+        return f"{code} (0x{code:08X})"
+    if code < -1:
+        unsigned = code & 0xFFFFFFFF
+        return f"{code} (0x{unsigned:08X})"
+    return str(code)
+
+
+def build_managed_subprocess_env(
+    exe_path: str, extra_env: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Build a clean environment for native C++ ASR server subprocesses.
+
+    On Windows, strips PyTorch wheel ``torch\\lib`` directories previously
+    prepended to ``PATH`` by the ASR worker and places the executable's own
+    directory first so bundled runtime DLLs are resolved cleanly.
+    """
+    env = dict(os.environ)
+    if os.name == "nt":
+        exe_dir = os.path.dirname(os.path.abspath(exe_path)) if exe_path else ""
+        path_key = next((k for k in env if k.lower() == "path"), "PATH")
+        raw_path = env.get(path_key, "")
+        filtered: list[str] = []
+        seen: set[str] = set()
+        if exe_dir:
+            norm_exe_dir = os.path.normcase(os.path.normpath(exe_dir))
+            seen.add(norm_exe_dir)
+            filtered.append(exe_dir)
+        for entry in raw_path.split(os.pathsep):
+            if not entry:
+                continue
+            norm = os.path.normcase(os.path.normpath(entry))
+            lower_slash = norm.replace("\\", "/")
+            if lower_slash.endswith("/torch/lib"):
+                continue
+            if norm in seen:
+                continue
+            seen.add(norm)
+            filtered.append(entry)
+        env[path_key] = os.pathsep.join(filtered)
+    if extra_env:
+        for key, value in extra_env.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = str(value)
+    return env
+
+
+def start_stderr_drain(
+    proc: subprocess.Popen | None, max_lines: int = 80
+) -> tuple[collections.deque[str], threading.Thread | None]:
+    """Continuously drain ``proc.stderr`` into a bounded deque to prevent pipe stalls."""
+    buf: collections.deque[str] = collections.deque(maxlen=max_lines)
+    stream = getattr(proc, "stderr", None)
+    if not isinstance(stream, io.IOBase):
+        return buf, None
+
+    def _drain():
+        try:
+            for raw in stream:
+                if isinstance(raw, bytes):
+                    line = raw.decode("utf-8", errors="replace").strip()
+                else:
+                    line = str(raw).strip()
+                if line:
+                    buf.append(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=_drain, daemon=True)
+    thread.start()
+    return buf, thread
+
+
+def format_stderr_tail(
+    buf: collections.deque[str] | list[str] | None,
+    drain_thread: threading.Thread | None = None,
+    limit: int = 12,
+    join_timeout: float = 0.5,
+) -> str:
+    """Wait briefly for the stderr drain thread and return the last ``limit`` lines."""
+    if drain_thread is not None:
+        try:
+            drain_thread.join(timeout=join_timeout)
+        except Exception:
+            pass
+    if not buf:
+        return ""
+    tail = list(buf)[-limit:]
+    return " | ".join(line for line in tail if line)
 
 
 def attach_windows_kill_on_close_job(proc: subprocess.Popen):

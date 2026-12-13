@@ -305,7 +305,8 @@ def worker_main(conn, config: dict):
                 {
                     "engine_type": config.get("engine_type"),
                     "display_name": config.get("display_name"),
-                    "device": config.get("device"),
+                    "device": getattr(engine_holder[0], "device", None)
+                    or config.get("device"),
                 },
             )
         )

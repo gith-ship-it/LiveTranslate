@@ -1638,6 +1638,78 @@ class TestQwen3AdversarialRegressions:
         assert "-ngl" in cpu_cmd and cpu_cmd[cpu_cmd.index("-ngl") + 1] == "0"
         assert "--no-mmproj-offload" in cpu_cmd
 
+    def test_spawn_llama_server_recovers_from_vulkan_crash_via_coopmat_and_cpu_fallback(
+        self, monkeypatch, tmp_path
+    ):
+        import io
+
+        exe = tmp_path / "llama-server"
+        dec = tmp_path / "Qwen3-ASR-0.6B-Q8_0.gguf"
+        mmp = tmp_path / "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+        exe.write_text("", encoding="utf-8")
+        dec.write_bytes(b"d")
+        mmp.write_bytes(b"m")
+
+        attempts: list[tuple[list[str], dict[str, str]]] = []
+
+        class _CrashProc:
+            pid = 8081
+            returncode = 3221226505
+
+            def __init__(self):
+                self.stderr = io.BytesIO(b"ggml_vulkan: crash\n")
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        class _LiveProc:
+            pid = 8082
+            returncode = None
+
+            def __init__(self):
+                self.stderr = io.BytesIO(b"server listening\n")
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(cmd, **kw):
+            attempts.append((list(cmd), dict(kw.get("env") or {})))
+            if len(attempts) <= 2:
+                return _CrashProc()
+            return _LiveProc()
+
+        monkeypatch.setattr(asr_qwen3.subprocess, "Popen", fake_popen)
+        monkeypatch.setattr(asr_qwen3, "_probe_qwen3_server", lambda *a, **kw: True)
+        monkeypatch.setattr(asr_qwen3, "make_openai_client", lambda *a, **kw: MagicMock())
+        monkeypatch.setattr(asr_qwen3, "_terminate_process", lambda p: None)
+
+        eng = asr_qwen3.Qwen3ASREngine.__new__(asr_qwen3.Qwen3ASREngine)
+        eng.model_size = "0.6b"
+        eng.device = "cuda:0"
+        eng.timeout = 5.0
+        eng._server_proc = None
+        eng._job_handle = None
+        eng._spawn_llama_server(str(exe), str(dec), str(mmp))
+
+        assert len(attempts) == 3
+        assert attempts[1][1].get("GGML_VK_DISABLE_COOPMAT") == "1"
+        assert attempts[1][1].get("GGML_VK_DISABLE_COOPMAT2") == "1"
+        assert attempts[2][0][attempts[2][0].index("-ngl") + 1] == "0"
+        assert "--no-mmproj-offload" in attempts[2][0]
+        assert eng.device == "cpu"
+
     def test_parse_qwen3_output_preserves_english_sentences_starting_with_language(self):
         assert asr_audio_utils.parse_qwen3_asr_output(
             "Language it is amazing", "language English"

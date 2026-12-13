@@ -22,15 +22,20 @@ from asr_audio_utils import (
     strip_nemotron_lang_tag,
 )
 from asr_process_utils import (
+    SubprocessPrematureExit as _SubprocessPrematureExit,
     allocate_free_port as _allocate_free_port,
     attach_windows_kill_on_close_job as _attach_windows_kill_on_close_job,
+    build_managed_subprocess_env as _build_managed_subprocess_env,
     close_windows_handle as _close_windows_handle,
+    format_exit_code as _format_exit_code,
+    format_stderr_tail as _format_stderr_tail,
     is_loopback_url as _is_loopback_url,
     make_linux_pdeathsig_preexec as _make_linux_pdeathsig_preexec,
     make_probe_client as _make_probe_client,  # noqa: F401
     normalize_openai_server_url as _shared_normalize_openai_server_url,
     probe_server_health as _probe_server_health,
     server_health_bases as _server_health_bases,  # noqa: F401
+    start_stderr_drain as _start_stderr_drain,
     terminate_process as _terminate_process,
 )
 from translator import LANGUAGE_DISPLAY, make_openai_client
@@ -529,8 +534,18 @@ class NemotronASREngine:
             f"(model={self._nemo_speech_model_id})"
         )
 
-    def _spawn_nemo_speech(self, exe_path: str, gguf_path: str) -> None:
+    def _spawn_nemo_speech_once(
+        self,
+        exe_path: str,
+        gguf_path: str,
+        *,
+        force_cpu: bool = False,
+        extra_env: dict[str, str] | None = None,
+        stage_label: str = "gpu",
+    ) -> None:
         port = _allocate_free_port()
+        # Disable multi-stream dynamic batching + 16-slot warmup arena for single-user
+        # local live translation (lower latency, lower VRAM, avoids Vulkan batch warmup crash).
         cmd = [
             exe_path,
             "serve",
@@ -541,13 +556,20 @@ class NemotronASREngine:
             "--port",
             str(port),
             "--no-ui",
+            "--asr.batching.enabled=false",
+            "--asr.batching.state_arena_slots",
+            "1",
         ]
-        if str(getattr(self, "device", "cuda") or "cuda").strip().lower().startswith("cpu"):
+        if force_cpu:
             cmd.extend(["--asr.backend.gpu", "-1"])
         popen_kwargs: dict = {
             "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "env": _build_managed_subprocess_env(exe_path, extra_env=extra_env),
         }
+        exe_dir = os.path.dirname(os.path.abspath(exe_path)) if exe_path else ""
+        if exe_dir and os.path.isdir(exe_dir):
+            popen_kwargs["cwd"] = exe_dir
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
@@ -555,9 +577,13 @@ class NemotronASREngine:
             if preexec is not None:
                 popen_kwargs["preexec_fn"] = preexec
 
-        log.info(f"Starting managed nemo-speech server on 127.0.0.1:{port} ({gguf_path})")
+        log.info(
+            f"Starting managed nemo-speech server [{stage_label}] on "
+            f"127.0.0.1:{port} ({gguf_path})"
+        )
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._server_proc = proc
+        stderr_buf, stderr_thread = _start_stderr_drain(proc)
 
         base_url = f"http://127.0.0.1:{port}"
         api_base = f"{base_url}/v1"
@@ -567,8 +593,14 @@ class NemotronASREngine:
             self._job_handle = _attach_windows_kill_on_close_job(proc)
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    raise RuntimeError(
-                        f"Managed nemo-speech server exited prematurely with code {proc.returncode}"
+                    tail = _format_stderr_tail(stderr_buf, stderr_thread)
+                    code_str = _format_exit_code(proc.returncode)
+                    detail = f" | stderr: {tail}" if tail else ""
+                    raise _SubprocessPrematureExit(
+                        f"Managed nemo-speech server [{stage_label}] exited "
+                        f"prematurely with code {code_str}{detail}",
+                        returncode=proc.returncode,
+                        stderr_tail=tail,
                     )
                 if _probe_nemo_speech_server(base_url, proxy="none", timeout=1.0):
                     ready = True
@@ -576,9 +608,11 @@ class NemotronASREngine:
                 time.sleep(0.25)
 
             if not ready:
+                tail = _format_stderr_tail(stderr_buf, None)
+                detail = f" | stderr: {tail}" if tail else ""
                 raise RuntimeError(
                     f"Managed nemo-speech server did not become ready within "
-                    f"{_SERVER_STARTUP_TIMEOUT:.0f}s at {base_url}"
+                    f"{_SERVER_STARTUP_TIMEOUT:.0f}s at {base_url}{detail}"
                 )
 
             self._active_server_url = api_base
@@ -593,7 +627,12 @@ class NemotronASREngine:
                 fallback=os.path.basename(gguf_path) or NEMOTRON_MODEL_ID,
             )
             self.active_runtime = "nemo-speech"
-            log.info(f"Managed nemo-speech server ready: {api_base} (pid={proc.pid})")
+            if force_cpu:
+                self.device = "cpu"
+            log.info(
+                f"Managed nemo-speech server ready [{stage_label}]: "
+                f"{api_base} (pid={proc.pid}, model={self._nemo_speech_model_id})"
+            )
         except BaseException:
             self._server_proc = None
             _terminate_process(proc)
@@ -601,6 +640,56 @@ class NemotronASREngine:
             self._job_handle = None
             _close_windows_handle(job)
             raise
+
+    def _spawn_nemo_speech(self, exe_path: str, gguf_path: str) -> None:
+        wants_cpu = str(getattr(self, "device", "cuda") or "cuda").strip().lower().startswith("cpu")
+        if wants_cpu:
+            stages: list[tuple[str, bool, dict[str, str] | None]] = [
+                ("cpu", True, None),
+            ]
+        else:
+            # 1. Native GPU (Vulkan/CUDA, single-stream).
+            # 2. Safe Vulkan GPU (disable cooperative matrix — fixes Blackwell RTX 50
+            #    series / driver 0xC0000409 crashes while keeping GPU acceleration).
+            # 3. CPU fallback (--asr.backend.gpu -1, ~6x real-time on desktop CPUs).
+            stages = [
+                ("gpu", False, None),
+                (
+                    "gpu-no-coopmat",
+                    False,
+                    {
+                        "GGML_VK_DISABLE_COOPMAT": "1",
+                        "GGML_VK_DISABLE_COOPMAT2": "1",
+                    },
+                ),
+                ("cpu-fallback", True, None),
+            ]
+
+        last_exc: _SubprocessPrematureExit | None = None
+        for idx, (stage_label, force_cpu, extra_env) in enumerate(stages):
+            try:
+                self._spawn_nemo_speech_once(
+                    exe_path,
+                    gguf_path,
+                    force_cpu=force_cpu,
+                    extra_env=extra_env,
+                    stage_label=stage_label,
+                )
+                if idx > 0 and last_exc is not None:
+                    log.warning(
+                        f"nemo-speech recovered via [{stage_label}] after "
+                        f"previous launch failure: {last_exc}"
+                    )
+                return
+            except _SubprocessPrematureExit as exc:
+                last_exc = exc
+                if idx + 1 < len(stages):
+                    next_label = stages[idx + 1][0]
+                    log.warning(
+                        f"{exc}; retrying managed nemo-speech server with [{next_label}]"
+                    )
+                    continue
+                raise
 
     def _init_transformers(self, model_src: str) -> None:
         try:

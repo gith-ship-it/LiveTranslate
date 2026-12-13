@@ -22,13 +22,18 @@ from asr_audio_utils import (
     parse_qwen3_asr_output,
 )
 from asr_process_utils import (
+    SubprocessPrematureExit as _SubprocessPrematureExit,
     allocate_free_port as _allocate_free_port,
     attach_windows_kill_on_close_job as _attach_windows_kill_on_close_job,
+    build_managed_subprocess_env as _build_managed_subprocess_env,
     close_windows_handle as _close_windows_handle,
+    format_exit_code as _format_exit_code,
+    format_stderr_tail as _format_stderr_tail,
     is_loopback_url as _is_loopback_url,
     make_linux_pdeathsig_preexec as _make_linux_pdeathsig_preexec,
     normalize_openai_server_url as _shared_normalize_openai_server_url,
     probe_server_health as _probe_server_health,
+    start_stderr_drain as _start_stderr_drain,
     terminate_process as _terminate_process,
 )
 from translator import LANGUAGE_DISPLAY, make_openai_client
@@ -709,11 +714,17 @@ class Qwen3ASREngine:
         self.active_runtime = "llama-server"
         log.info(f"Qwen3-ASR ({self.model_size}) attached to llama-server: {api_base}")
 
-    def _spawn_llama_server(
-        self, exe_path: str, decoder_gguf: str, mmproj_gguf: str
+    def _spawn_llama_server_once(
+        self,
+        exe_path: str,
+        decoder_gguf: str,
+        mmproj_gguf: str,
+        *,
+        use_gpu: bool,
+        extra_env: dict[str, str] | None = None,
+        stage_label: str = "gpu",
     ) -> None:
         port = _allocate_free_port()
-        use_gpu = not str(self.device or "cuda").strip().lower().startswith("cpu")
         cmd = [
             exe_path,
             "-m",
@@ -736,8 +747,12 @@ class Qwen3ASREngine:
             cmd.append("--no-mmproj-offload")
         popen_kwargs: dict = {
             "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "env": _build_managed_subprocess_env(exe_path, extra_env=extra_env),
         }
+        exe_dir = os.path.dirname(os.path.abspath(exe_path)) if exe_path else ""
+        if exe_dir and os.path.isdir(exe_dir):
+            popen_kwargs["cwd"] = exe_dir
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
@@ -746,11 +761,12 @@ class Qwen3ASREngine:
                 popen_kwargs["preexec_fn"] = preexec
 
         log.info(
-            f"Starting managed llama-server for Qwen3-ASR ({self.model_size}) "
-            f"on 127.0.0.1:{port} (ngl={'99' if use_gpu else '0'})"
+            f"Starting managed llama-server [{stage_label}] for Qwen3-ASR "
+            f"({self.model_size}) on 127.0.0.1:{port} (ngl={'99' if use_gpu else '0'})"
         )
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._server_proc = proc
+        stderr_buf, stderr_thread = _start_stderr_drain(proc)
 
         base_url = f"http://127.0.0.1:{port}"
         api_base = f"{base_url}/v1"
@@ -760,8 +776,14 @@ class Qwen3ASREngine:
             self._job_handle = _attach_windows_kill_on_close_job(proc)
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    raise RuntimeError(
-                        f"Managed llama-server exited prematurely with code {proc.returncode}"
+                    tail = _format_stderr_tail(stderr_buf, stderr_thread)
+                    code_str = _format_exit_code(proc.returncode)
+                    detail = f" | stderr: {tail}" if tail else ""
+                    raise _SubprocessPrematureExit(
+                        f"Managed llama-server [{stage_label}] exited "
+                        f"prematurely with code {code_str}{detail}",
+                        returncode=proc.returncode,
+                        stderr_tail=tail,
                     )
                 if _probe_qwen3_server(base_url, proxy="none", timeout=1.0):
                     ready = True
@@ -769,9 +791,11 @@ class Qwen3ASREngine:
                 time.sleep(0.25)
 
             if not ready:
+                tail = _format_stderr_tail(stderr_buf, None)
+                detail = f" | stderr: {tail}" if tail else ""
                 raise RuntimeError(
                     f"Managed llama-server did not become ready within "
-                    f"{_SERVER_STARTUP_TIMEOUT:.0f}s at {base_url}"
+                    f"{_SERVER_STARTUP_TIMEOUT:.0f}s at {base_url}{detail}"
                 )
 
             self._active_server_url = api_base
@@ -782,9 +806,11 @@ class Qwen3ASREngine:
                 timeout=self.timeout,
             )
             self.active_runtime = "llama-server"
+            if not use_gpu:
+                self.device = "cpu"
             log.info(
-                f"Managed llama-server ready for Qwen3-ASR ({self.model_size}): "
-                f"{api_base} (pid={proc.pid})"
+                f"Managed llama-server ready [{stage_label}] for Qwen3-ASR "
+                f"({self.model_size}): {api_base} (pid={proc.pid})"
             )
         except BaseException:
             self._server_proc = None
@@ -793,6 +819,55 @@ class Qwen3ASREngine:
             self._job_handle = None
             _close_windows_handle(job)
             raise
+
+    def _spawn_llama_server(
+        self, exe_path: str, decoder_gguf: str, mmproj_gguf: str
+    ) -> None:
+        wants_gpu = not str(getattr(self, "device", "cuda") or "cuda").strip().lower().startswith("cpu")
+        if not wants_gpu:
+            stages: list[tuple[str, bool, dict[str, str] | None]] = [
+                ("cpu", False, None),
+            ]
+        else:
+            stages = [
+                ("gpu", True, None),
+                (
+                    "gpu-no-coopmat",
+                    True,
+                    {
+                        "GGML_VK_DISABLE_COOPMAT": "1",
+                        "GGML_VK_DISABLE_COOPMAT2": "1",
+                    },
+                ),
+                ("cpu-fallback", False, None),
+            ]
+
+        last_exc: _SubprocessPrematureExit | None = None
+        for idx, (stage_label, use_gpu, extra_env) in enumerate(stages):
+            try:
+                self._spawn_llama_server_once(
+                    exe_path,
+                    decoder_gguf,
+                    mmproj_gguf,
+                    use_gpu=use_gpu,
+                    extra_env=extra_env,
+                    stage_label=stage_label,
+                )
+                if idx > 0 and last_exc is not None:
+                    log.warning(
+                        f"llama-server recovered via [{stage_label}] after "
+                        f"previous launch failure: {last_exc}"
+                    )
+                return
+            except _SubprocessPrematureExit as exc:
+                last_exc = exc
+                if idx + 1 < len(stages):
+                    next_label = stages[idx + 1][0]
+                    log.warning(
+                        f"{exc}; retrying managed llama-server with [{next_label}]"
+                    )
+                    continue
+                raise
 
     def _init_transformers(self, model_src: str) -> None:
         try:

@@ -8,13 +8,19 @@ Usage:
   - OBS: Window Capture → select "LiveTranslate Subtitle" → check "Allow Transparency"
 """
 
+import copy
 import ctypes
+import json
+import sys
+import threading
 import time
 from pathlib import Path
 
-import json
+import i18n
+from i18n import is_china_mainland_locale, normalize_lang_code
 
 from PyQt6.QtCore import (
+    QAbstractAnimation,
     Qt, QPoint, QRect, pyqtSignal, pyqtSlot, pyqtProperty,
     QPropertyAnimation, QParallelAnimationGroup, QEasingCurve, QTimer,
 )
@@ -35,6 +41,94 @@ from PyQt6.QtWidgets import QApplication, QWidget, QVBoxLayout
 # to whatever is behind it, so it never blocks the video player / browser.
 _GWL_EXSTYLE = -20
 _WS_EX_TRANSPARENT = 0x20
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
+_SWP_CLICKTHROUGH_FLAGS = (
+    _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED
+)
+_WIN32_FUNCS = None
+
+
+def _get_win32_user32():
+    """Return configured (HWND, GetWindowLongW, SetWindowLongW, SetWindowPos) on Windows."""
+    global _WIN32_FUNCS
+    if sys.platform != "win32":
+        return None
+    if _WIN32_FUNCS is not None:
+        return _WIN32_FUNCS or None
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        get_wl = user32.GetWindowLongW
+        get_wl.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_wl.restype = ctypes.c_long
+
+        set_wl = user32.SetWindowLongW
+        set_wl.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        set_wl.restype = ctypes.c_long
+
+        set_wp = user32.SetWindowPos
+        set_wp.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        set_wp.restype = wintypes.BOOL
+        _WIN32_FUNCS = (wintypes.HWND, get_wl, set_wl, set_wp)
+    except Exception:
+        _WIN32_FUNCS = False
+    return _WIN32_FUNCS or None
+
+
+def _set_win32_click_through(hwnd: int, transparent: bool) -> bool:
+    """Apply or clear WS_EX_TRANSPARENT via Win32 with SWP_FRAMECHANGED."""
+    funcs = _get_win32_user32()
+    if not funcs:
+        return False
+    hwnd_type, get_wl, set_wl, set_wp = funcs
+    try:
+        h = hwnd_type(int(hwnd))
+        style = get_wl(h, _GWL_EXSTYLE)
+        if transparent:
+            if style & _WS_EX_TRANSPARENT:
+                return True
+            new_style = style | _WS_EX_TRANSPARENT
+        else:
+            if not (style & _WS_EX_TRANSPARENT):
+                return True
+            new_style = style & ~_WS_EX_TRANSPARENT
+        set_wl(h, _GWL_EXSTYLE, new_style)
+        set_wp(h, None, 0, 0, 0, 0, _SWP_CLICKTHROUGH_FLAGS)
+        return True
+    except Exception:
+        return False
+
+
+def _is_traditional_chinese_locale() -> bool:
+    """Return True when active locale is Traditional Chinese (zh_TW/zh_HK/zh_MO)."""
+    if is_china_mainland_locale():
+        return False
+    try:
+        loc = i18n._get_system_locale_name()
+        if loc:
+            return i18n._is_chinese_locale(loc)
+    except Exception:
+        pass
+    return False
+
+
+_DEFAULT_CJK_FONT = (
+    "Microsoft JhengHei" if _is_traditional_chinese_locale() else "Microsoft YaHei"
+)
+_DEFAULT_TARGET_LANG = "zh-TW" if _is_traditional_chinese_locale() else "zh"
 
 
 def _resolve_image_path(path: str) -> str:
@@ -46,6 +140,7 @@ def _resolve_image_path(path: str) -> str:
         return str(p) if p.exists() else ""
     resolved = Path(__file__).parent / p
     return str(resolved) if resolved.exists() else ""
+
 
 # Default subtitle window settings
 DEFAULT_SUBTITLE_WIN_SETTINGS = {
@@ -65,7 +160,7 @@ DEFAULT_SUBTITLE_WIN_SETTINGS = {
         {
             "type": "original",
             "enabled": True,
-            "font_family": "Microsoft YaHei",
+            "font_family": _DEFAULT_CJK_FONT,
             "font_size": 24,
             "color": "#FFFFFF",
             "opacity": 255,
@@ -80,9 +175,9 @@ DEFAULT_SUBTITLE_WIN_SETTINGS = {
         },
         {
             "type": "translation",
-            "lang": "zh",
+            "lang": _DEFAULT_TARGET_LANG,
             "enabled": True,
-            "font_family": "Microsoft YaHei",
+            "font_family": _DEFAULT_CJK_FONT,
             "font_size": 28,
             "color": "#FFD700",
             "opacity": 255,
@@ -100,10 +195,10 @@ DEFAULT_SUBTITLE_WIN_SETTINGS = {
 
 
 def _merge_settings(base, override):
-    result = {**base}
+    result = copy.deepcopy(base)
     for k, v in (override or {}).items():
         if k == "lines" and isinstance(v, list):
-            result["lines"] = v
+            result["lines"] = copy.deepcopy(v)
         else:
             result[k] = v
     return result
@@ -128,7 +223,7 @@ class _SubtitleTextWidget(QWidget):
         super().__init__(parent)
         self._text = ""
         self._wrapped_lines = []
-        self._font = QFont("Microsoft YaHei", 24)
+        self._font = QFont(_DEFAULT_CJK_FONT, 24)
         self._color = QColor(255, 255, 255)
         self._outline_enabled = True
         self._outline_color = QColor(0, 0, 0)
@@ -179,7 +274,9 @@ class _SubtitleTextWidget(QWidget):
     slide_offset_y = pyqtProperty(float, _get_slide_offset_y, _set_slide_offset_y)
 
     def set_config(self, cfg: dict):
-        self._font = QFont(cfg.get("font_family", "Microsoft YaHei"), cfg.get("font_size", 24))
+        self._font = QFont(
+            cfg.get("font_family") or _DEFAULT_CJK_FONT, cfg.get("font_size", 24)
+        )
         c = QColor(cfg.get("color", "#FFFFFF"))
         c.setAlpha(cfg.get("opacity", 255))
         self._color = c
@@ -196,21 +293,26 @@ class _SubtitleTextWidget(QWidget):
         self._update_height()
         self.update()
 
-    def set_text(self, text: str):
-        if self._text and text != self._text and self._exit_animation != "none":
+    def set_text(self, text: str, skip_exit: bool = False, animate_entry: bool = True):
+        if (
+            not skip_exit
+            and self._text
+            and text != self._text
+            and self._exit_animation != "none"
+        ):
             self._pending_text = text
             self._stop_all_animations()
             self.animate_out(callback=self._apply_pending_text)
             return
 
-        self._apply_text_immediate(text)
+        self._apply_text_immediate(text, animate_entry=animate_entry)
 
     def _apply_pending_text(self):
         text = getattr(self, "_pending_text", "")
         self._pending_text = None
         self._apply_text_immediate(text)
 
-    def _apply_text_immediate(self, text: str):
+    def _apply_text_immediate(self, text: str, animate_entry: bool = True):
         # Stop any running animations and reset to final state
         self._stop_all_animations()
         self._content_opacity_val = 1.0
@@ -224,15 +326,32 @@ class _SubtitleTextWidget(QWidget):
         self.update()
         self.height_changed.emit()
 
-        if text:
+        if text and animate_entry:
             self.animate_in()
 
+    def _clear_anim_ref(self, group):
+        if self._anim_group is group:
+            self._anim_group = None
+
     def _stop_all_animations(self):
-        if self._anim_group and self._anim_group.state() != self._anim_group.State.Stopped:
-            self._anim_group.stop()
+        group = self._anim_group
         self._anim_group = None
+        if group is None:
+            return
+        try:
+            try:
+                group.finished.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            if group.state() != QAbstractAnimation.State.Stopped:
+                group.stop()
+            else:
+                group.deleteLater()
+        except RuntimeError:
+            pass
 
     def animate_in(self):
+        self._stop_all_animations()
         anim_type = self._entry_animation
         if anim_type == "none":
             self._content_opacity_val = 1.0
@@ -245,7 +364,7 @@ class _SubtitleTextWidget(QWidget):
         group = QParallelAnimationGroup(self)
 
         # Opacity animation (all types fade in)
-        opacity_anim = QPropertyAnimation(self, b"content_opacity", self)
+        opacity_anim = QPropertyAnimation(self, b"content_opacity", group)
         opacity_anim.setDuration(dur)
         opacity_anim.setStartValue(0.0)
         opacity_anim.setEndValue(1.0)
@@ -256,38 +375,40 @@ class _SubtitleTextWidget(QWidget):
         h = self.height() or 40
 
         if anim_type == "slide_left":
-            slide = QPropertyAnimation(self, b"slide_offset_x", self)
+            slide = QPropertyAnimation(self, b"slide_offset_x", group)
             slide.setDuration(dur)
             slide.setStartValue(float(-w))
             slide.setEndValue(0.0)
             slide.setEasingCurve(QEasingCurve.Type.OutCubic)
             group.addAnimation(slide)
         elif anim_type == "slide_right":
-            slide = QPropertyAnimation(self, b"slide_offset_x", self)
+            slide = QPropertyAnimation(self, b"slide_offset_x", group)
             slide.setDuration(dur)
             slide.setStartValue(float(w))
             slide.setEndValue(0.0)
             slide.setEasingCurve(QEasingCurve.Type.OutCubic)
             group.addAnimation(slide)
         elif anim_type == "slide_up":
-            slide = QPropertyAnimation(self, b"slide_offset_y", self)
+            slide = QPropertyAnimation(self, b"slide_offset_y", group)
             slide.setDuration(dur)
             slide.setStartValue(float(h))
             slide.setEndValue(0.0)
             slide.setEasingCurve(QEasingCurve.Type.OutCubic)
             group.addAnimation(slide)
         elif anim_type == "slide_down":
-            slide = QPropertyAnimation(self, b"slide_offset_y", self)
+            slide = QPropertyAnimation(self, b"slide_offset_y", group)
             slide.setDuration(dur)
             slide.setStartValue(float(-h))
             slide.setEndValue(0.0)
             slide.setEasingCurve(QEasingCurve.Type.OutCubic)
             group.addAnimation(slide)
 
+        group.finished.connect(lambda g=group: self._clear_anim_ref(g))
+
         self._content_opacity_val = 0.0
         self.update()
         self._anim_group = group
-        group.start()
+        group.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def animate_out(self, callback=None, anim_type=None, duration=None):
         if anim_type is None:
@@ -295,6 +416,7 @@ class _SubtitleTextWidget(QWidget):
         if duration is None:
             duration = self._animation_duration
         if anim_type == "none":
+            self._stop_all_animations()
             self._content_opacity_val = 0.0
             self.update()
             if callback:
@@ -305,7 +427,7 @@ class _SubtitleTextWidget(QWidget):
 
         group = QParallelAnimationGroup(self)
 
-        opacity_anim = QPropertyAnimation(self, b"content_opacity", self)
+        opacity_anim = QPropertyAnimation(self, b"content_opacity", group)
         opacity_anim.setDuration(duration)
         opacity_anim.setStartValue(self._content_opacity_val)
         opacity_anim.setEndValue(0.0)
@@ -316,39 +438,40 @@ class _SubtitleTextWidget(QWidget):
         h = self.height() or 40
 
         if anim_type == "slide_left":
-            slide = QPropertyAnimation(self, b"slide_offset_x", self)
+            slide = QPropertyAnimation(self, b"slide_offset_x", group)
             slide.setDuration(duration)
             slide.setStartValue(0.0)
             slide.setEndValue(float(-w))
             slide.setEasingCurve(QEasingCurve.Type.InCubic)
             group.addAnimation(slide)
         elif anim_type == "slide_right":
-            slide = QPropertyAnimation(self, b"slide_offset_x", self)
+            slide = QPropertyAnimation(self, b"slide_offset_x", group)
             slide.setDuration(duration)
             slide.setStartValue(0.0)
             slide.setEndValue(float(w))
             slide.setEasingCurve(QEasingCurve.Type.InCubic)
             group.addAnimation(slide)
         elif anim_type == "slide_up":
-            slide = QPropertyAnimation(self, b"slide_offset_y", self)
+            slide = QPropertyAnimation(self, b"slide_offset_y", group)
             slide.setDuration(duration)
             slide.setStartValue(0.0)
             slide.setEndValue(float(-h))
             slide.setEasingCurve(QEasingCurve.Type.InCubic)
             group.addAnimation(slide)
         elif anim_type == "slide_down":
-            slide = QPropertyAnimation(self, b"slide_offset_y", self)
+            slide = QPropertyAnimation(self, b"slide_offset_y", group)
             slide.setDuration(duration)
             slide.setStartValue(0.0)
             slide.setEndValue(float(h))
             slide.setEasingCurve(QEasingCurve.Type.InCubic)
             group.addAnimation(slide)
 
+        group.finished.connect(lambda g=group: self._clear_anim_ref(g))
         if callback:
             group.finished.connect(callback)
 
         self._anim_group = group
-        group.start()
+        group.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def split_text(self, text: str) -> list:
         """Split text into segments that fit within available width."""
@@ -408,7 +531,12 @@ class _SubtitleTextWidget(QWidget):
             self._last_width = w
             self._rewrap()
             self._text_cache = None
-            self.setFixedHeight(self.desired_height())
+            new_h = self.desired_height()
+            old_h = self.height()
+            self.setFixedHeight(new_h)
+            self.update()
+            if new_h != old_h:
+                self.height_changed.emit()
 
     def _render_text_pixmap(self):
         lines = self._wrapped_lines or [self._text]
@@ -501,7 +629,11 @@ class SubtitleWindow(QWidget):
 
     def __init__(self, settings=None):
         super().__init__()
+        self._state_lock = threading.RLock()
+        self._cached_visible = False
+        self._cached_target_languages: frozenset[str] = frozenset()
         self._settings = _merge_settings(DEFAULT_SUBTITLE_WIN_SETTINGS, settings)
+        self._update_cached_target_languages()
         self._text_widgets = []
         self._sentences = []  # [(original, {lang: text, ...}), ...]
         self._drag_pos = None
@@ -523,9 +655,25 @@ class SubtitleWindow(QWidget):
         self._last_insert_time = 0.0
         self._min_display_ms = 1500  # minimum ms before a sentence can be replaced
         self._height_anim = None
+        self._anchor_center_y: float | None = None
 
         self._setup_ui()
         self.update_text_signal.connect(self._on_update_text)
+
+    def _update_cached_target_languages(self):
+        langs = set()
+        for cfg in self._settings.get("lines", []):
+            if cfg.get("enabled", True) and cfg.get("type") == "translation":
+                lang = cfg.get("lang", "")
+                if lang:
+                    langs.add(lang)
+        with self._state_lock:
+            self._cached_target_languages = frozenset(langs)
+
+    def is_visible_snapshot(self) -> bool:
+        """Thread-safe snapshot of window visibility (updated on GUI thread)."""
+        with self._state_lock:
+            return self._cached_visible
 
     @staticmethod
     def _is_pos_visible(x, y, margin=50):
@@ -535,17 +683,49 @@ class SubtitleWindow(QWidget):
                 return True
         return False
 
-    def _clamp_to_screen(self):
-        x, y = self.x(), self.y()
-        if self._is_pos_visible(x, y):
-            return
-        screen = QApplication.screenAt(QPoint(x, y))
+    def _clamped_pos(self, x: int, y: int, w: int, h: int) -> tuple[int, int]:
+        screen = QApplication.screenAt(QPoint(x + w // 2, y + h // 2))
+        if screen is None:
+            screen = QApplication.screenAt(QPoint(x, y))
         if screen is None:
             screen = QApplication.primaryScreen()
+        if screen is None:
+            return x, y
         geo = screen.availableGeometry()
-        nx = max(geo.left(), min(x, geo.right() - self.width()))
-        ny = max(geo.top(), min(y, geo.bottom() - self.height()))
-        self.move(nx, ny)
+        max_x = geo.left() + max(0, geo.width() - w)
+        max_y = geo.top() + max(0, geo.height() - h)
+        nx = max(geo.left(), min(x, max_x))
+        ny = max(geo.top(), min(y, max_y))
+        return nx, ny
+
+    def _clamp_to_screen(self):
+        x, y = self.x(), self.y()
+        nx, ny = self._clamped_pos(x, y, self.width(), self.height())
+        if nx != x or ny != y:
+            super().move(nx, ny)
+
+    def move(self, *args):
+        """Move window (user/external call) and update vertical center anchor."""
+        self._stop_height_anim()
+        super().move(*args)
+        self._anchor_center_y = self.y() + self.height() / 2.0
+
+    def _stop_height_anim(self):
+        anim = self._height_anim
+        self._height_anim = None
+        if anim is None:
+            return
+        try:
+            try:
+                anim.finished.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            if anim.state() != QAbstractAnimation.State.Stopped:
+                anim.stop()
+            else:
+                anim.deleteLater()
+        except RuntimeError:
+            pass
 
     def _setup_ui(self):
         self.setWindowFlags(
@@ -558,15 +738,6 @@ class SubtitleWindow(QWidget):
 
         s = self._settings
         w = s.get("window_width", 1000)
-        saved_x = s.get("window_x")
-        saved_y = s.get("window_y")
-        if saved_x is not None and saved_y is not None:
-            if self._is_pos_visible(saved_x, saved_y):
-                self.move(saved_x, saved_y)
-            else:
-                self.move(100, 100)
-        else:
-            self.move(100, 100)
         self.setFixedWidth(w)
 
         self._main_layout = QVBoxLayout(self)
@@ -585,7 +756,21 @@ class SubtitleWindow(QWidget):
         self._main_layout.addWidget(self._content)
 
         self._apply_background()
-        self._fit_height_animated()
+
+        # Size directly to target height before positioning so startup never
+        # jumps downward from Qt's unshown 480px default height.
+        init_h = self._calc_target_height()
+        self.setFixedHeight(init_h)
+
+        saved_x = s.get("window_x")
+        saved_y = s.get("window_y")
+        if saved_x is not None and saved_y is not None and self._is_pos_visible(saved_x, saved_y):
+            nx, ny = self._clamped_pos(saved_x, saved_y, w, init_h)
+        else:
+            nx, ny = self._clamped_pos(100, 100, w, init_h)
+        super().move(nx, ny)
+        self._anchor_center_y = ny + init_h / 2.0
+
         self.set_click_through(self._click_through)
 
     def _rebuild_text_widgets(self):
@@ -594,10 +779,14 @@ class SubtitleWindow(QWidget):
             w.deleteLater()
         self._text_widgets = []
 
+        margins = self._content_layout.contentsMargins()
+        content_w = max(1, self._settings.get("window_width", 1000) - margins.left() - margins.right())
+
         for line_cfg in self._settings.get("lines", []):
             if not line_cfg.get("enabled", True):
                 continue
             tw = _SubtitleTextWidget()
+            tw.resize(content_w, tw.height())
             tw.set_config(line_cfg)
             tw.height_changed.connect(self._fit_height_animated)
             self._text_widgets.append(tw)
@@ -631,69 +820,65 @@ class SubtitleWindow(QWidget):
                 total += spacing
         return max(total, 20)
 
+    def _anchored_target_pos(self, new_h: int) -> tuple[int, int]:
+        if self._anchor_center_y is None:
+            self._anchor_center_y = self.y() + self.height() / 2.0
+        target_y = round(self._anchor_center_y - new_h / 2.0)
+        return self._clamped_pos(self.x(), target_y, self.width(), new_h)
+
     def _fit_height_snap(self):
         new_h = self._calc_target_height()
         old_h = self.height()
         if new_h == old_h:
+            self._clamp_to_screen()
             return
-        if self._height_anim and self._height_anim.state() != QPropertyAnimation.State.Stopped:
-            self._height_anim.stop()
-        self.move(self.x(), self.y() - (new_h - old_h) // 2)
+        self._stop_height_anim()
+        target_x, target_y = self._anchored_target_pos(new_h)
         self.setFixedHeight(new_h)
-        self._clamp_to_screen()
-        self.position_changed.emit()
+        super().move(target_x, target_y)
 
     def _fit_height_animated(self):
         new_h = self._calc_target_height()
         old_h = self.height()
         if new_h == old_h:
             return
-        if self._height_anim and self._height_anim.state() != QPropertyAnimation.State.Stopped:
-            self._height_anim.stop()
+        self._stop_height_anim()
 
-        target_y = self.y() - (new_h - old_h) // 2
+        target_x, target_y = self._anchored_target_pos(new_h)
         self.setMinimumHeight(min(old_h, new_h))
         self.setMaximumHeight(max(old_h, new_h))
 
-        anim = QPropertyAnimation(self, b"geometry")
+        anim = QPropertyAnimation(self, b"geometry", self)
         anim.setDuration(150)
         anim.setStartValue(QRect(self.x(), self.y(), self.width(), old_h))
-        anim.setEndValue(QRect(self.x(), target_y, self.width(), new_h))
+        anim.setEndValue(QRect(target_x, target_y, self.width(), new_h))
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
-        def on_finished():
+        def on_finished(a=anim):
+            if self._height_anim is a:
+                self._height_anim = None
             self.setFixedHeight(new_h)
             self._clamp_to_screen()
-            self.position_changed.emit()
+
         anim.finished.connect(on_finished)
 
         self._height_anim = anim
-        anim.start()
+        anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def apply_settings(self, settings: dict):
         self._settings = _merge_settings(DEFAULT_SUBTITLE_WIN_SETTINGS, settings)
-
-        for w in self._text_widgets:
-            self._content_layout.removeWidget(w)
-            w.deleteLater()
-        self._text_widgets = []
-
-        for line_cfg in self._settings.get("lines", []):
-            if not line_cfg.get("enabled", True):
-                continue
-            tw = _SubtitleTextWidget()
-            tw.set_config(line_cfg)
-            tw.height_changed.connect(self._fit_height_animated)
-            self._text_widgets.append(tw)
-            self._content_layout.addWidget(tw)
-
-        self._content_layout.setSpacing(self._settings.get("line_spacing", 8))
+        self._update_cached_target_languages()
+        self._is_hidden_by_timeout = False
 
         w = self._settings.get("window_width", 1000)
         self.setFixedWidth(w)
+        self._content_layout.setSpacing(self._settings.get("line_spacing", 8))
 
+        self._rebuild_text_widgets()
         self._apply_background()
-        self._refresh_display()
+        self._refresh_display(skip_exit=True, animate_entry=False)
+        self._fit_height_snap()
+        QTimer.singleShot(0, self._fit_height_snap)
         self.set_click_through(self._settings.get("click_through", False))
 
         # Reset auto-hide timer with new settings
@@ -735,6 +920,12 @@ class SubtitleWindow(QWidget):
 
         for tw in self._text_widgets:
             tw._stop_all_animations()
+            if anim_type == "none":
+                tw._content_opacity_val = 1.0
+                tw._slide_offset_x_val = 0.0
+                tw._slide_offset_y_val = 0.0
+                tw.update()
+                continue
             # Set hidden state
             tw._content_opacity_val = 0.0
             if restore_type == "slide_left":
@@ -749,7 +940,7 @@ class SubtitleWindow(QWidget):
             # Use the entry animation mechanism with overridden type
             old_entry = tw._entry_animation
             old_dur = tw._animation_duration
-            tw._entry_animation = restore_type if restore_type != "none" else "fade"
+            tw._entry_animation = restore_type
             tw._animation_duration = duration
             tw.animate_in()
             tw._entry_animation = old_entry
@@ -767,28 +958,26 @@ class SubtitleWindow(QWidget):
 
     def _apply_click_through(self):
         try:
-            hwnd = int(self.winId())
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            if self._click_through:
-                if not (style & _WS_EX_TRANSPARENT):
-                    ctypes.windll.user32.SetWindowLongW(
-                        hwnd, _GWL_EXSTYLE, style | _WS_EX_TRANSPARENT
-                    )
-            elif style & _WS_EX_TRANSPARENT:
-                ctypes.windll.user32.SetWindowLongW(
-                    hwnd, _GWL_EXSTYLE, style & ~_WS_EX_TRANSPARENT
-                )
+            _set_win32_click_through(int(self.winId()), self._click_through)
         except Exception:
             pass
 
     def showEvent(self, event):
         super().showEvent(event)
+        with self._state_lock:
+            self._cached_visible = True
         # Qt resets the extended style across hide/show, so re-assert it here.
         self._apply_click_through()
+
+    def hideEvent(self, event):
+        with self._state_lock:
+            self._cached_visible = False
+        super().hideEvent(event)
 
     # --- Middle-click drag ---
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.MiddleButton:
+            self._stop_height_anim()
             self._drag_pos = (
                 event.globalPosition().toPoint()
                 - self.frameGeometry().topLeft()
@@ -797,17 +986,20 @@ class SubtitleWindow(QWidget):
 
     def mouseMoveEvent(self, event):
         if self._drag_pos and event.buttons() & Qt.MouseButton.MiddleButton:
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            super().move(event.globalPosition().toPoint() - self._drag_pos)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.MiddleButton:
             if self._drag_pos:
                 self._drag_pos = None
+                self._anchor_center_y = self.y() + self.height() / 2.0
                 self.position_changed.emit()
         super().mouseReleaseEvent(event)
 
     def closeEvent(self, event):
+        with self._state_lock:
+            self._cached_visible = False
         self.window_closed.emit()
         super().closeEvent(event)
 
@@ -859,9 +1051,13 @@ class SubtitleWindow(QWidget):
             self._sentences = self._sentences[-max_sentences:]
 
         if self._is_hidden_by_timeout:
+            # Apply the new text first without playing an invisible exit animation
+            # or competing entry animation, then run the restore animation on it.
+            self._refresh_display(skip_exit=True, animate_entry=False)
             self._restore_from_auto_hide()
+        else:
+            self._refresh_display()
 
-        self._refresh_display()
         self._restart_auto_hide_timer()
         self._last_insert_time = time.monotonic() * 1000
 
@@ -872,11 +1068,10 @@ class SubtitleWindow(QWidget):
             timer.deleteLater()
         self._pending_segment_timers.clear()
 
-
-    def _refresh_display(self):
+    def _refresh_display(self, skip_exit: bool = False, animate_entry: bool = True):
         if not self._sentences:
             for tw in self._text_widgets:
-                tw.set_text("")
+                tw.set_text("", skip_exit=True, animate_entry=False)
             self._fit_height_snap()
             return
 
@@ -893,6 +1088,7 @@ class SubtitleWindow(QWidget):
                 texts = [s[0] for s in self._sentences if s[0]]
             else:
                 lang = cfg.get("lang", "")
+                norm_lang = normalize_lang_code(lang) if lang else ""
                 texts = []
                 for _, tl_dict in self._sentences:
                     if isinstance(tl_dict, str):
@@ -900,25 +1096,33 @@ class SubtitleWindow(QWidget):
                             texts.append(tl_dict)
                     elif lang and lang in tl_dict:
                         texts.append(tl_dict[lang])
-                    elif "" in tl_dict and tl_dict[""]:
-                        texts.append(tl_dict[""])
                     else:
-                        for v in tl_dict.values():
-                            if v:
-                                texts.append(v)
-                                break
-            tw.set_text(" | ".join(texts) if len(texts) > 1 else (texts[0] if texts else ""))
+                        matched = None
+                        if norm_lang:
+                            for k, v in tl_dict.items():
+                                if k and normalize_lang_code(k) == norm_lang and v:
+                                    matched = v
+                                    break
+                        if matched is not None:
+                            texts.append(matched)
+                        elif "" in tl_dict and tl_dict[""]:
+                            texts.append(tl_dict[""])
+                        else:
+                            for v in tl_dict.values():
+                                if v:
+                                    texts.append(v)
+                                    break
+            tw.set_text(
+                " | ".join(texts) if len(texts) > 1 else (texts[0] if texts else ""),
+                skip_exit=skip_exit,
+                animate_entry=animate_entry,
+            )
             wi += 1
 
     def get_target_languages(self) -> set:
-        """Return set of unique target language codes from enabled translation lines."""
-        langs = set()
-        for cfg in self._settings.get("lines", []):
-            if cfg.get("enabled", True) and cfg.get("type") == "translation":
-                lang = cfg.get("lang", "")
-                if lang:
-                    langs.add(lang)
-        return langs
+        """Thread-safe: return set of unique target language codes from enabled translation lines."""
+        with self._state_lock:
+            return set(self._cached_target_languages)
 
     def clear(self):
         self._sentences.clear()
@@ -930,5 +1134,5 @@ class SubtitleWindow(QWidget):
             tw._content_opacity_val = 1.0
             tw._slide_offset_x_val = 0.0
             tw._slide_offset_y_val = 0.0
-            tw.set_text("")
+            tw.set_text("", skip_exit=True, animate_entry=False)
         self._fit_height_snap()

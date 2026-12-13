@@ -1,4 +1,4 @@
-# LiveTranslate - One-click installer
+﻿# LiveTranslate - One-click installer
 # Usage: Double-click install.bat (or run: powershell -ExecutionPolicy Bypass -File install.ps1)
 
 $ErrorActionPreference = "Stop"
@@ -152,12 +152,24 @@ Write-Step "Creating virtual environment..."
 # half-built, created with a different Python, or corrupted (see issue #18).
 # If it's broken, recreate it; otherwise reuse it.
 function Test-VenvHealthy {
-    param([string]$VenvPythonExe)
+    param(
+        [string]$VenvPythonExe,
+        [string]$VenvPipExe
+    )
     if (-not (Test-Path $VenvPythonExe)) { return $false }
+    if ($VenvPipExe -and -not (Test-Path $VenvPipExe)) { return $false }
     try {
-        $ver = & $VenvPythonExe --version 2>&1
+        $ver = (@(& $VenvPythonExe --version 2>&1) -join " ").Trim()
         if ($LASTEXITCODE -ne 0) { return $false }
-        if ($ver -notmatch "Python \d+\.\d+") { return $false }
+        if ($ver -notmatch "Python (\d+)\.(\d+)") { return $false }
+        $major = [int]$Matches[1]
+        $minor = [int]$Matches[2]
+        if ($major -ne 3 -or $minor -lt 10 -or $minor -gt 12) {
+            Write-Warn "Existing venv uses unsupported $ver (need Python 3.10-3.12)"
+            return $false
+        }
+        $null = & $VenvPythonExe -m pip --version 2>&1
+        if ($LASTEXITCODE -ne 0) { return $false }
         return $true
     } catch {
         return $false
@@ -165,11 +177,12 @@ function Test-VenvHealthy {
 }
 
 $VenvPython = ".venv\Scripts\python.exe"
+$VenvPip = ".venv\Scripts\pip.exe"
 if (Test-Path ".venv") {
-    if (Test-VenvHealthy $VenvPython) {
+    if (Test-VenvHealthy $VenvPython $VenvPip) {
         Write-Ok "Existing venv is healthy, reusing"
     } else {
-        Write-Warn "Existing venv is broken or incomplete, recreating..."
+        Write-Warn "Existing venv is broken, unsupported, or incomplete, recreating..."
         Remove-Item -Recurse -Force .venv -ErrorAction SilentlyContinue
         & $PythonCmd -m venv .venv
         if ($LASTEXITCODE -ne 0) {
@@ -207,21 +220,54 @@ Write-Step "Detecting GPU..."
 $HasNvidia = $false
 $CudaVer = "cu126"
 try {
-    $gpu = & nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>$null
-    if ($LASTEXITCODE -eq 0 -and $gpu) {
-        $HasNvidia = $true
-        Write-Ok "NVIDIA GPU detected: $($gpu.Trim())"
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $rawGpu = @(& nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $rawGpu.Count -gt 0) {
+            $gpuLines = @(
+                $rawGpu |
+                ForEach-Object { ([string]$_) -split '[\r\n]+' } |
+                ForEach-Object { $_.Trim() } |
+                Where-Object { $_ -ne "" }
+            )
+            if ($gpuLines.Count -gt 0) {
+                $HasNvidia = $true
+                Write-Ok "NVIDIA GPU detected: $($gpuLines -join '; ')"
 
-        # Detect compute capability to choose CUDA version
-        # Blackwell (sm_120, compute_cap >= 12.0) requires cu128
-        $cc = & nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null
-        if ($LASTEXITCODE -eq 0 -and $cc) {
-            $ccVal = [double]($cc.Trim())
-            if ($ccVal -ge 12.0) {
-                $CudaVer = "cu128"
-                Write-Ok "Blackwell+ architecture (sm_$($cc.Trim() -replace '\.','')) detected, using CUDA 12.8"
-            } else {
-                Write-Ok "Compute capability $($cc.Trim()), using CUDA 12.6"
+                # Detect compute capability across all NVIDIA GPUs and take the maximum.
+                # Blackwell (sm_120, compute_cap >= 12.0) requires cu128.
+                $rawCc = @(& nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $rawCc.Count -gt 0) {
+                    $ccLines = @(
+                        $rawCc |
+                        ForEach-Object { ([string]$_) -split '[\r\n]+' } |
+                        ForEach-Object { $_.Trim() } |
+                        Where-Object { $_ -ne "" }
+                    )
+                    $maxCc = $null
+                    $maxCcStr = ""
+                    foreach ($line in $ccLines) {
+                        $parsed = 0.0
+                        if ([double]::TryParse(
+                                $line,
+                                [System.Globalization.NumberStyles]::Float,
+                                [System.Globalization.CultureInfo]::InvariantCulture,
+                                [ref]$parsed)) {
+                            if ($null -eq $maxCc -or $parsed -gt $maxCc) {
+                                $maxCc = $parsed
+                                $maxCcStr = $line
+                            }
+                        }
+                    }
+                    if ($null -ne $maxCc) {
+                        if ($maxCc -ge 12.0) {
+                            $CudaVer = "cu128"
+                            Write-Ok "Blackwell+ architecture (sm_$($maxCcStr -replace '\.','')) detected, using CUDA 12.8"
+                        } else {
+                            $CudaVer = "cu126"
+                            Write-Ok "Compute capability $maxCcStr, using CUDA 12.6"
+                        }
+                    }
+                }
             }
         }
     }
@@ -235,15 +281,33 @@ if (-not $HasNvidia) {
 Write-Host ""
 if ($HasNvidia) {
     $cudaLabel = if ($CudaVer -eq "cu128") { "CUDA 12.8" } else { "CUDA 12.6" }
+    $altCudaVer = if ($CudaVer -eq "cu128") { "cu126" } else { "cu128" }
+    $altCudaLabel = if ($altCudaVer -eq "cu128") {
+        "CUDA 12.8 (NVIDIA RTX 50xx / Blackwell)"
+    } else {
+        "CUDA 12.6 (NVIDIA RTX 40xx and older)"
+    }
     Write-Host "  [1] $cudaLabel (recommended for your NVIDIA GPU)" -ForegroundColor White
-    Write-Host "  [2] CPU only" -ForegroundColor White
-    $choice = Read-Host "  Select PyTorch version [1]"
-    if ($choice -eq "2") { $HasNvidia = $false }
+    Write-Host "  [2] $altCudaLabel" -ForegroundColor White
+    Write-Host "  [3] CPU only" -ForegroundColor White
+    $choice = ([string](Read-Host "  Select PyTorch version [1]")).Trim()
+    if ($choice -eq "2") {
+        $CudaVer = $altCudaVer
+    } elseif ($choice -eq "3") {
+        $HasNvidia = $false
+    }
 } else {
     Write-Host "  [1] CPU only" -ForegroundColor White
-    Write-Host "  [2] CUDA (if you have NVIDIA GPU)" -ForegroundColor White
-    $choice = Read-Host "  Select PyTorch version [1]"
-    if ($choice -eq "2") { $HasNvidia = $true }
+    Write-Host "  [2] CUDA 12.8 (NVIDIA RTX 50xx / Blackwell)" -ForegroundColor White
+    Write-Host "  [3] CUDA 12.6 (NVIDIA RTX 40xx and older)" -ForegroundColor White
+    $choice = ([string](Read-Host "  Select PyTorch version [1]")).Trim()
+    if ($choice -eq "2") {
+        $HasNvidia = $true
+        $CudaVer = "cu128"
+    } elseif ($choice -eq "3") {
+        $HasNvidia = $true
+        $CudaVer = "cu126"
+    }
 }
 
 # ── Step 4: Install PyTorch ──
@@ -252,11 +316,62 @@ Write-Step "Installing PyTorch (this may take a few minutes)..."
 # Do not let an interrupted install look complete to start.bat.
 Remove-Item -LiteralPath $ReadyMarker -Force -ErrorAction SilentlyContinue
 
-if ($HasNvidia) {
-    Write-Host "  Using index: $CudaVer" -ForegroundColor Gray
-    & $Pip install torch torchaudio --index-url https://download.pytorch.org/whl/$CudaVer
+function Test-TorchVariantMatch {
+    param(
+        [string]$InstalledVersion,
+        [string]$ExpectedVariant
+    )
+    if (-not $InstalledVersion) { return $false }
+    if ($ExpectedVariant -eq "cpu") {
+        return ($InstalledVersion -match '\+cpu$') -or ($InstalledVersion -notmatch '\+')
+    }
+    return $InstalledVersion -match ("\+" + [regex]::Escape($ExpectedVariant) + "$")
+}
+
+function Get-InstalledDistVersion {
+    param(
+        [string]$PythonExe,
+        [string]$PackageName
+    )
+    try {
+        $out = @(& $PythonExe -c "import importlib.metadata as m; print(m.version('$PackageName'))" 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) {
+            return ([string]($out | Select-Object -Last 1)).Trim()
+        }
+    } catch {}
+    return $null
+}
+
+$TargetTorchVariant = if ($HasNvidia) { $CudaVer } else { "cpu" }
+$TargetTorchIndex = "https://download.pytorch.org/whl/$TargetTorchVariant"
+
+$InstalledTorch = Get-InstalledDistVersion $Python "torch"
+$InstalledTorchAudio = Get-InstalledDistVersion $Python "torchaudio"
+
+$ForceTorchReinstall = $false
+if ($InstalledTorch -and -not (Test-TorchVariantMatch $InstalledTorch $TargetTorchVariant)) {
+    Write-Warn "Installed PyTorch ($InstalledTorch) does not match target ($TargetTorchVariant); force-reinstalling..."
+    $ForceTorchReinstall = $true
+} elseif ($InstalledTorchAudio -and ($InstalledTorchAudio -match '\+') -and -not (Test-TorchVariantMatch $InstalledTorchAudio $TargetTorchVariant)) {
+    Write-Warn "Installed torchaudio ($InstalledTorchAudio) does not match target ($TargetTorchVariant); force-reinstalling..."
+    $ForceTorchReinstall = $true
+} elseif ($InstalledTorch) {
+    $torchImportOk = $false
+    try {
+        $null = & $Python -c "import torch" 2>$null
+        if ($LASTEXITCODE -eq 0) { $torchImportOk = $true }
+    } catch {}
+    if (-not $torchImportOk) {
+        Write-Warn "Installed PyTorch ($InstalledTorch) failed to import; force-reinstalling..."
+        $ForceTorchReinstall = $true
+    }
+}
+
+Write-Host "  Using index: $TargetTorchVariant" -ForegroundColor Gray
+if ($ForceTorchReinstall) {
+    & $Pip install --force-reinstall torch torchaudio --index-url $TargetTorchIndex
 } else {
-    & $Pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+    & $Pip install torch torchaudio --index-url $TargetTorchIndex
 }
 
 if ($LASTEXITCODE -ne 0) {
@@ -264,7 +379,20 @@ if ($LASTEXITCODE -ne 0) {
     Read-Host "Press Enter to exit"
     exit 1
 }
-Write-Ok "PyTorch installed"
+
+$VerifiedTorch = $null
+try {
+    $out = @(& $Python -c "import torch; print(torch.__version__)" 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) {
+        $VerifiedTorch = ([string]($out | Select-Object -Last 1)).Trim()
+    }
+} catch {}
+if (-not (Test-TorchVariantMatch $VerifiedTorch $TargetTorchVariant)) {
+    Write-Err "Installed PyTorch ($VerifiedTorch) still does not match target ($TargetTorchVariant)"
+    Read-Host "Press Enter to exit"
+    exit 1
+}
+Write-Ok "PyTorch installed ($VerifiedTorch)"
 
 # ── Step 5: Install dependencies ──
 Write-Step "Installing dependencies from requirements.txt..."

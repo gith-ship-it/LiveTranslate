@@ -340,16 +340,120 @@ def is_silero_cached() -> bool:
     return any(torch_hub.glob("snakers4_silero-vad*")) if torch_hub.exists() else False
 
 
-def _ms_model_path(org, name):
-    """Return the first existing ModelScope cache path, or the default.
+_WEIGHT_SUFFIXES = (".pt", ".pth", ".bin", ".safetensors", ".onnx")
+_INCOMPLETE_SUFFIXES = (".incomplete", ".part", ".tmp")
+_QWEN_MIN_BYTES = 50_000_000
 
-    Layouts by SDK version: {org}/{name} = <=1.37 with explicit cache_dir;
-    models/{org}/{name} = 1.34~1.37 env-default cache, which >=1.38 keeps
-    reusing as legacy even when cache_dir is passed (dots in names written
-    as ___ by old SDKs); hub trees = older SDKs; models/{org}--{name}/
-    snapshots/{revision} = >=1.38 fresh cache.
-    """
+
+def _mtime_sort_key(path: Path) -> tuple[float, str]:
+    try:
+        return (path.stat().st_mtime, path.name)
+    except OSError:
+        return (0.0, path.name)
+
+
+def _is_hidden_or_temp(rel_parts: tuple[str, ...]) -> bool:
+    return any(part.startswith(".") for part in rel_parts)
+
+
+def _dir_complete(
+    model_dir: Path,
+    min_bytes: int = 50_000_000,
+    config_files: tuple[str, ...] | None = ("config.yaml", "config.json"),
+    require_weights: bool = True,
+    exclude_subdirs: tuple[str, ...] = (),
+) -> bool:
+    """True when model_dir has config, real resolved weights, and no broken/incomplete links."""
+    if not model_dir.is_dir():
+        return False
+    if config_files:
+        has_config = False
+        for cfg in config_files:
+            cfg_path = model_dir / cfg
+            try:
+                if cfg_path.is_file() and cfg_path.stat().st_size > 0:
+                    has_config = True
+                    break
+            except OSError:
+                continue
+        if not has_config:
+            return False
+
+    total_bytes = 0
+    has_weight_file = False
+    try:
+        entries = list(model_dir.rglob("*"))
+    except OSError:
+        return False
+
+    for f in entries:
+        try:
+            rel_parts = f.relative_to(model_dir).parts
+        except ValueError:
+            continue
+        if not rel_parts or _is_hidden_or_temp(rel_parts):
+            continue
+        if exclude_subdirs and rel_parts[0] in exclude_subdirs:
+            continue
+        if f.is_dir() and not f.is_symlink():
+            continue
+        if f.suffix in _INCOMPLETE_SUFFIXES or f.name.endswith(".lock"):
+            continue
+        try:
+            if f.is_symlink():
+                resolved = f.resolve()
+                if resolved.suffix in _INCOMPLETE_SUFFIXES:
+                    return False
+                if not resolved.exists():
+                    return False
+                if resolved.is_dir():
+                    continue
+                size = resolved.stat().st_size
+            else:
+                size = f.stat().st_size
+        except OSError:
+            return False
+
+        total_bytes += size
+        if f.suffix in _WEIGHT_SUFFIXES and size > 0:
+            has_weight_file = True
+
+    if require_weights and not has_weight_file:
+        return False
+    return total_bytes >= min_bytes
+
+
+def _is_nano_repo(model_dir: Path, repo_name: str = "") -> bool:
+    if "nano" in repo_name.lower():
+        return True
+    if (model_dir / "Qwen3-0.6B").is_dir():
+        return True
+    cfg_path = model_dir / "config.yaml"
+    if cfg_path.is_file():
+        try:
+            return "Qwen3-0.6B" in cfg_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+    return False
+
+
+def _ms_candidate_dirs(org: str, name: str) -> list[Path]:
+    """Return all existing ModelScope candidate directories for (org, name)."""
     ms_root = MODELS_DIR / "modelscope"
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(path: Path):
+        if not path.is_dir():
+            return
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(path)
+
     for sub in (
         ms_root / org / name,
         ms_root / "models" / org / name,
@@ -357,18 +461,131 @@ def _ms_model_path(org, name):
         ms_root / "hub" / "models" / org / name,
         ms_root / "hub" / org / name,
     ):
-        if sub.exists():
-            return sub
+        _add(sub)
+
     snap_root = ms_root / "models" / f"{org}--{name}" / "snapshots"
     if snap_root.is_dir():
-        snaps = sorted(d for d in snap_root.iterdir() if d.is_dir())
-        if snaps:
-            return snaps[-1]
-    return ms_root / org / name
+        try:
+            snaps = sorted(
+                (d for d in snap_root.iterdir() if d.is_dir()),
+                key=_mtime_sort_key,
+                reverse=True,
+            )
+        except OSError:
+            snaps = []
+        for snap in snaps:
+            _add(snap)
+
+    return candidates
 
 
-def _hf_repo_complete(org: str, name: str, min_bytes: int = 50_000_000) -> bool:
-    """True if a HuggingFace repo cache exists AND finished downloading.
+def _ms_repo_root(path: Path) -> Path:
+    """Map a ModelScope >=1.38 snapshots/{rev} leaf back to its repo root."""
+    if path.parent.name == "snapshots":
+        return path.parent.parent
+    return path
+
+
+def _ms_cache_roots(org: str, name: str) -> list[Path]:
+    """Return existing ModelScope repo root directories for size reporting and deletion."""
+    ms_root = MODELS_DIR / "modelscope"
+    candidates = [
+        ms_root / org / name,
+        ms_root / "models" / org / name,
+        ms_root / "models" / org / name.replace(".", "___"),
+        ms_root / "hub" / "models" / org / name,
+        ms_root / "hub" / org / name,
+        ms_root / "models" / f"{org}--{name}",
+    ]
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        if not path.exists():
+            continue
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key not in seen:
+            seen.add(key)
+            roots.append(path)
+    return roots
+
+
+def _ms_valid_dir(
+    org: str,
+    name: str,
+    min_bytes: int = 50_000_000,
+    config_files: tuple[str, ...] | None = ("config.yaml", "config.json"),
+    require_qwen: bool | None = None,
+) -> Path | None:
+    """Return the newest complete ModelScope cache directory for (org, name), or None."""
+    for candidate in _ms_candidate_dirs(org, name):
+        is_nano = (
+            require_qwen
+            if require_qwen is not None
+            else _is_nano_repo(candidate, repo_name=name)
+        )
+        exclude = ("Qwen3-0.6B",) if is_nano else ()
+        if not _dir_complete(
+            candidate,
+            min_bytes=min_bytes,
+            config_files=config_files,
+            exclude_subdirs=exclude,
+        ):
+            continue
+        if is_nano and not qwen_weights_present(
+            candidate, min_bytes=min(min_bytes, _QWEN_MIN_BYTES)
+        ):
+            continue
+        return candidate
+    return None
+
+
+def _ms_repo_complete(
+    org: str,
+    name: str,
+    min_bytes: int = 50_000_000,
+    require_qwen: bool | None = None,
+) -> bool:
+    """True if a ModelScope repo cache exists AND finished downloading."""
+    return (
+        _ms_valid_dir(
+            org,
+            name,
+            min_bytes=min_bytes,
+            require_qwen=require_qwen,
+        )
+        is not None
+    )
+
+
+def _ms_model_path(org, name):
+    """Return the first valid/existing ModelScope cache path, or the default.
+
+    Layouts by SDK version: {org}/{name} = <=1.37 with explicit cache_dir;
+    models/{org}/{name} = 1.34~1.37 env-default cache, which >=1.38 keeps
+    reusing as legacy even when cache_dir is passed (dots in names written
+    as ___ by old SDKs); hub trees = older SDKs; models/{org}--{name}/
+    snapshots/{revision} = >=1.38 fresh cache.
+    """
+    valid = _ms_valid_dir(org, name, require_qwen=False)
+    if valid is not None:
+        return valid
+    candidates = _ms_candidate_dirs(org, name)
+    if candidates:
+        return candidates[0]
+    return MODELS_DIR / "modelscope" / org / name
+
+
+def _hf_valid_snapshot(
+    org: str,
+    name: str,
+    min_bytes: int = 50_000_000,
+    config_files: tuple[str, ...] | None = ("config.yaml", "config.json"),
+    require_qwen: bool | None = None,
+) -> Path | None:
+    """Return the most recently modified complete HuggingFace snapshot, or None.
 
     A killed/aborted download leaves snapshot entries pointing at missing blobs
     (broken symlinks) or '.incomplete' blobs; treating that as cached makes the
@@ -376,25 +593,58 @@ def _hf_repo_complete(org: str, name: str, min_bytes: int = 50_000_000) -> bool:
     symlinks; a broken link raises) and the resolved bytes are substantial. This
     ignores orphan '.incomplete' blobs left behind by an earlier interrupted run.
     """
-    snap_root = MODELS_DIR / "huggingface" / "hub" / f"models--{org}--{name}" / "snapshots"
-    if not snap_root.exists():
-        return False
-    for snap in snap_root.iterdir():
-        if not snap.is_dir():
+    snap_root = (
+        MODELS_DIR / "huggingface" / "hub" / f"models--{org}--{name}" / "snapshots"
+    )
+    if not snap_root.is_dir():
+        return None
+    try:
+        snaps = sorted(
+            (d for d in snap_root.iterdir() if d.is_dir()),
+            key=_mtime_sort_key,
+            reverse=True,
+        )
+    except OSError:
+        return None
+
+    for snap in snaps:
+        is_nano = (
+            require_qwen
+            if require_qwen is not None
+            else _is_nano_repo(snap, repo_name=name)
+        )
+        exclude = ("Qwen3-0.6B",) if is_nano else ()
+        if not _dir_complete(
+            snap,
+            min_bytes=min_bytes,
+            config_files=config_files,
+            exclude_subdirs=exclude,
+        ):
             continue
-        total = 0
-        broken = False
-        for f in snap.rglob("*"):
-            if f.is_dir():
-                continue
-            try:
-                total += f.stat().st_size
-            except OSError:
-                broken = True
-                break
-        if not broken and total >= min_bytes:
-            return True
-    return False
+        if is_nano and not qwen_weights_present(
+            snap, min_bytes=min(min_bytes, _QWEN_MIN_BYTES)
+        ):
+            continue
+        return snap
+    return None
+
+
+def _hf_repo_complete(
+    org: str,
+    name: str,
+    min_bytes: int = 50_000_000,
+    require_qwen: bool | None = None,
+) -> bool:
+    """True if a HuggingFace repo cache exists AND finished downloading."""
+    return (
+        _hf_valid_snapshot(
+            org,
+            name,
+            min_bytes=min_bytes,
+            require_qwen=require_qwen,
+        )
+        is not None
+    )
 
 
 def is_asr_cached(engine_type, model_size="medium", hub="ms") -> bool:
@@ -404,43 +654,29 @@ def is_asr_cached(engine_type, model_size="medium", hub="ms") -> bool:
             if engine_type in FUNASR_LEGACY_ENGINE_ALIASES
             else normalize_funasr_model_key(model_size)
         )
+        is_nano = funasr_profile(model_key)["family"] == "funasr-nano"
         # Accept cache from either hub to avoid redundant downloads; the repo
         # namespace can differ between ModelScope and HuggingFace (SenseVoice).
         ms_org, ms_name = funasr_model_id(model_key, "ms").split("/")
         hf_org, hf_name = funasr_model_id(model_key, "hf").split("/")
-        if not (
-            _ms_model_path(ms_org, ms_name).exists()
-            or _hf_repo_complete(hf_org, hf_name)
-        ):
-            return False
-        # Nano's Qwen3-0.6B weights download separately; require them so the
-        # download flow (not the deadline-bound worker) pulls them up-front.
-        if funasr_profile(model_key)["family"] == "funasr-nano":
-            model_dir = get_local_model_path(engine_type, hub, funasr_model=model_size)
-            if not model_dir or not qwen_weights_present(model_dir):
-                return False
-        return True
+        return _ms_repo_complete(
+            ms_org, ms_name, require_qwen=is_nano
+        ) or _hf_repo_complete(hf_org, hf_name, require_qwen=is_nano)
     if engine_type == "anime-whisper":
-        # HF-only (not published to ModelScope). Check that snapshots dir actually
-        # contains weight files; an .incomplete blob means a prior run aborted mid-download.
+        # HF-only (not published to ModelScope). Validate snapshot completeness,
+        # broken symlinks, config.json, and resolved weight bytes.
         model_id = ASR_MODEL_IDS[engine_type]
         org, name = model_id.split("/")
-        snap_root = (
-            MODELS_DIR / "huggingface" / "hub" / f"models--{org}--{name}" / "snapshots"
-        )
-        if not snap_root.exists():
-            return False
-        for snap in snap_root.iterdir():
-            if not snap.is_dir():
-                continue
-            has_weights = any(
-                (snap / fn).exists()
-                for fn in ("model.safetensors", "pytorch_model.bin")
+        return (
+            _hf_valid_snapshot(
+                org,
+                name,
+                min_bytes=50_000_000,
+                config_files=("config.json",),
+                require_qwen=False,
             )
-            has_config = (snap / "config.json").exists()
-            if has_weights and has_config:
-                return True
-        return False
+            is not None
+        )
     elif engine_type == "whisper":
         if model_size not in _WHISPER_SIZES:
             return resolve_custom_whisper_model(model_size) is not None
@@ -448,7 +684,10 @@ def is_asr_cached(engine_type, model_size="medium", hub="ms") -> bool:
             _MODEL_SIZE_BYTES.get(f"whisper-{model_size}", 50_000_000) * 0.5
         )
         return _hf_repo_complete(
-            "Systran", f"faster-whisper-{model_size}", min_bytes=min_bytes
+            "Systran",
+            f"faster-whisper-{model_size}",
+            min_bytes=min_bytes,
+            require_qwen=False,
         )
     return True
 
@@ -495,46 +734,65 @@ def get_missing_models(engine, model_size, hub) -> list:
 
 
 def get_local_model_path(engine_type, hub="ms", funasr_model: str | None = None):
-    """Return local snapshot path if model is cached, else None.
+    """Return local validated snapshot path if model is cached, else None.
 
     Checks the preferred hub first, then falls back to the other hub.
+    Incomplete or broken caches are skipped so callers fall back cleanly.
     """
+    is_nano = False
+    config_files: tuple[str, ...] = ("config.yaml", "config.json")
     if engine_type == "funasr" or engine_type in FUNASR_LEGACY_ENGINE_ALIASES:
         model_key = (
             FUNASR_LEGACY_ENGINE_ALIASES[engine_type]
             if engine_type in FUNASR_LEGACY_ENGINE_ALIASES
             else normalize_funasr_model_key(funasr_model)
         )
+        is_nano = funasr_profile(model_key)["family"] == "funasr-nano"
+        config_files = ("config.yaml",)
         ms_org, ms_name = funasr_model_id(model_key, "ms").split("/")
         hf_org, hf_name = funasr_model_id(model_key, "hf").split("/")
     elif engine_type in ASR_MODEL_IDS:
+        if engine_type == "anime-whisper":
+            config_files = ("config.json",)
         ms_org, ms_name = asr_model_id(engine_type, "ms").split("/")
         hf_org, hf_name = asr_model_id(engine_type, "hf").split("/")
     else:
         return None
 
-    def _try_ms():
-        local = _ms_model_path(ms_org, ms_name)
-        return str(local) if local.exists() else None
-
-    def _try_hf():
-        snap_dir = (
-            MODELS_DIR
-            / "huggingface"
-            / "hub"
-            / f"models--{hf_org}--{hf_name}"
-            / "snapshots"
+    def _try_ms(require_qwen: bool):
+        local = _ms_valid_dir(
+            ms_org,
+            ms_name,
+            config_files=config_files,
+            require_qwen=require_qwen,
         )
-        if snap_dir.exists():
-            snaps = sorted(snap_dir.iterdir())
-            if snaps:
-                return str(snaps[-1])
-        return None
+        return str(local) if local is not None else None
 
-    if hub == "ms":
-        return _try_ms() or _try_hf()
-    else:
-        return _try_hf() or _try_ms()
+    def _try_hf(require_qwen: bool):
+        local = _hf_valid_snapshot(
+            hf_org,
+            hf_name,
+            config_files=config_files,
+            require_qwen=require_qwen,
+        )
+        return str(local) if local is not None else None
+
+    ordered = (_try_ms, _try_hf) if hub == "ms" else (_try_hf, _try_ms)
+
+    if is_nano:
+        # Prefer a cache that already has both base weights and Qwen3-0.6B weights;
+        # fall back to a valid base cache so download_asr()/ensure_qwen_weights()
+        # can populate Qwen3-0.6B in place.
+        for fn in ordered:
+            found = fn(True)
+            if found:
+                return found
+
+    for fn in ordered:
+        found = fn(False)
+        if found:
+            return found
+    return None
 
 
 def download_silero(proxy: str = "system"):
@@ -587,16 +845,55 @@ def _load_silero_relaxed_ssl():
         ssl._create_default_https_context = original
 
 
-def qwen_weights_present(model_dir) -> bool:
+def qwen_weights_present(model_dir, min_bytes: int | None = None) -> bool:
     """Whether a nano model's embedded Qwen3-0.6B weights are in place.
 
-    Nano repos ship the Qwen3-0.6B config but not its weights. A variant without
-    the subdir needs no Qwen weights, so absence of the subdir counts as present.
+    Nano repos ship the Qwen3-0.6B config but not its weights. If Qwen3-0.6B/
+    is absent, only return True when config.yaml exists with llm_conf and does
+    not reference Qwen3-0.6B (so aborted/partial downloads never pass).
     """
-    qwen_dir = Path(model_dir) / "Qwen3-0.6B"
+    threshold = _QWEN_MIN_BYTES if min_bytes is None else min_bytes
+    if not model_dir:
+        return False
+    root = Path(model_dir)
+    if not root.is_dir():
+        return False
+    qwen_dir = root / "Qwen3-0.6B"
     if not qwen_dir.is_dir():
-        return True
-    return any(f.suffix in (".safetensors", ".bin") for f in qwen_dir.iterdir())
+        config_path = root / "config.yaml"
+        if not config_path.is_file():
+            return False
+        try:
+            config_text = config_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+        if not config_text.strip() or "llm_conf" not in config_text:
+            return False
+        return "Qwen3-0.6B" not in config_text
+
+    weight_bytes = 0
+    try:
+        entries = list(qwen_dir.iterdir())
+    except OSError:
+        return False
+    for f in entries:
+        if f.name.startswith(".") or f.suffix in _INCOMPLETE_SUFFIXES:
+            continue
+        if f.suffix not in (".safetensors", ".bin"):
+            continue
+        try:
+            if f.is_symlink():
+                resolved = f.resolve()
+                if resolved.suffix in _INCOMPLETE_SUFFIXES or not resolved.exists():
+                    continue
+                size = resolved.stat().st_size
+            else:
+                size = f.stat().st_size
+        except OSError:
+            continue
+        if size > 0:
+            weight_bytes += size
+    return weight_bytes >= threshold
 
 
 def ensure_qwen_weights(model_dir, hub: str = "ms") -> None:
@@ -605,11 +902,10 @@ def ensure_qwen_weights(model_dir, hub: str = "ms") -> None:
     Kept off the ASR worker startup path: its 180s ready timeout would otherwise
     kill the process mid-download on slow links.
     """
+    if not model_dir or qwen_weights_present(model_dir):
+        return
     qwen_dir = Path(model_dir) / "Qwen3-0.6B"
-    if not qwen_dir.is_dir():
-        return
-    if any(f.suffix in (".safetensors", ".bin") for f in qwen_dir.iterdir()):
-        return
+    qwen_dir.mkdir(parents=True, exist_ok=True)
     log.info("Downloading Qwen3-0.6B weights (one-time)...")
     if hub == "hf":
         from huggingface_hub import snapshot_download
@@ -640,14 +936,17 @@ def download_asr(engine, model_size="medium", hub="ms", proxy="system"):
 
                 model_id = funasr_model_id(model_key, "ms")
                 log.info(f"Downloading {model_id} from ModelScope...")
-                snapshot_download(model_id=model_id, cache_dir=ms_cache)
+                downloaded_dir = snapshot_download(model_id=model_id, cache_dir=ms_cache)
             else:
                 from huggingface_hub import snapshot_download
 
                 model_id = funasr_model_id(model_key, "hf")
                 log.info(f"Downloading {model_id} from HuggingFace...")
-                snapshot_download(repo_id=model_id, cache_dir=hf_cache)
-            funasr_dir = get_local_model_path("funasr", hub=hub, funasr_model=model_key)
+                downloaded_dir = snapshot_download(repo_id=model_id, cache_dir=hf_cache)
+            funasr_dir = (
+                get_local_model_path("funasr", hub=hub, funasr_model=model_key)
+                or downloaded_dir
+            )
             neutralize_funasr_requirements(funasr_dir)
             if funasr_dir and funasr_profile(model_key)["family"] == "funasr-nano":
                 ensure_qwen_weights(funasr_dir, hub=hub)
@@ -691,10 +990,19 @@ def neutralize_funasr_requirements(model_dir) -> None:
 
 def dir_size(path) -> int:
     total = 0
+    seen: set[str] = set()
     try:
         for f in Path(path).rglob("*"):
-            if f.is_file():
+            try:
+                if not f.is_file():
+                    continue
+                resolved = str(f.resolve())
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
                 total += f.stat().st_size
+            except (OSError, PermissionError):
+                continue
     except (OSError, PermissionError):
         pass
     return total
@@ -725,10 +1033,9 @@ def get_cache_entries():
             model_key = None
         ms_org, ms_model = asr_model_id(engine, "ms", model_key).split("/")
         hf_org, hf_model = asr_model_id(engine, "hf", model_key).split("/")
-        ms_path = _ms_model_path(ms_org, ms_model)
+        for ms_root_path in _ms_cache_roots(ms_org, ms_model):
+            entries.append((f"{name} (ModelScope)", _ms_repo_root(ms_root_path)))
         hf_path = hf_base / f"models--{hf_org}--{hf_model}"
-        if ms_path.exists():
-            entries.append((f"{name} (ModelScope)", ms_path))
         if hf_path.exists():
             entries.append((f"{name} (HuggingFace)", hf_path))
 

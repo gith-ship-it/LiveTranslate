@@ -8,6 +8,10 @@ torch.set_num_threads(1)
 
 log = logging.getLogger("LiveTranslate.VAD")
 
+SILENCE_STATE_RESET_SEC = 30.0
+PERIODIC_STATE_RESET_SEC = 300.0
+MIN_SILENCE_CHUNKS_FOR_RESET = 3
+
 
 class VADProcessor:
     """Voice Activity Detection with multiple modes."""
@@ -50,6 +54,15 @@ class VADProcessor:
         self._is_speaking = False
         self._silence_counter = 0
         self._was_trimmed = False  # True after trim_front (interim ASR active)
+        self._buffer_epoch: int = 0
+
+        # Periodic silence-gated Silero LSTM state reset tracking (BUG-14)
+        self._silence_state_reset_sec = SILENCE_STATE_RESET_SEC
+        self._periodic_state_reset_sec = PERIODIC_STATE_RESET_SEC
+        self._min_silence_chunks_for_reset = MIN_SILENCE_CHUNKS_FOR_RESET
+        self._audio_since_state_reset = 0.0
+        self._idle_silence_sec = 0.0
+        self._idle_silence_chunks = 0
 
         # Pre-speech ring buffer: capture onset consonants before VAD triggers
         self._pre_speech_chunks = 3  # ~96ms at 32ms/chunk
@@ -94,9 +107,27 @@ class VADProcessor:
             )
             self._silence_limit = new_limit
 
+    @property
+    def buffer_epoch(self) -> int:
+        return self._buffer_epoch
+
+    def reset_states(self):
+        """Reset Silero VAD recurrent LSTM hidden states to prevent multi-hour drift."""
+        if self._model is not None and hasattr(self._model, "reset_states"):
+            try:
+                self._model.reset_states()
+            except Exception as e:
+                log.debug(f"Silero reset_states failed: {e}")
+        self._audio_since_state_reset = 0.0
+        self._idle_silence_sec = 0.0
+        self._idle_silence_chunks = 0
+
     def update_settings(self, settings: dict):
+        prev_mode = self.mode
         if "vad_mode" in settings:
             self.mode = settings["vad_mode"]
+            if self.mode == "silero" and prev_mode != "silero":
+                self.reset_states()
         if "vad_threshold" in settings:
             self.threshold = settings["vad_threshold"]
         if "energy_threshold" in settings:
@@ -159,8 +190,17 @@ class VADProcessor:
 
         effective_threshold = self.threshold if self.mode == "silero" else 0.5
         eff_silence_limit = self._get_effective_silence_limit()
+        chunk_sec = (
+            len(audio_chunk) / self.sample_rate
+            if len(audio_chunk) > 0
+            else self._chunk_duration
+        )
+        if self.mode == "silero":
+            self._audio_since_state_reset += chunk_sec
 
         if confidence >= effective_threshold:
+            self._idle_silence_sec = 0.0
+            self._idle_silence_chunks = 0
             # Record pause duration for adaptive mode
             if self._is_speaking and self._silence_counter > 0:
                 pause_dur = self._silence_counter * self._chunk_duration
@@ -184,13 +224,28 @@ class VADProcessor:
             self._confidence_history.append(confidence)
             self._speech_samples += len(audio_chunk)
         elif self._is_speaking:
+            self._idle_silence_sec = 0.0
+            self._idle_silence_chunks = 0
             self._silence_counter += 1
             self._speech_buffer.append(audio_chunk)
             self._confidence_history.append(confidence)
             self._speech_samples += len(audio_chunk)
         else:
-            # Not speaking: feed pre-speech ring buffer
+            # Not speaking: feed pre-speech ring buffer and periodically reset Silero LSTM
             self._pre_buffer.append(audio_chunk)
+            if self.mode == "silero":
+                self._idle_silence_sec += chunk_sec
+                self._idle_silence_chunks += 1
+                if self._idle_silence_sec >= self._silence_state_reset_sec or (
+                    self._audio_since_state_reset >= self._periodic_state_reset_sec
+                    and self._idle_silence_chunks >= self._min_silence_chunks_for_reset
+                ):
+                    log.debug(
+                        f"Silero VAD periodic state reset "
+                        f"(idle={self._idle_silence_sec:.1f}s, "
+                        f"total={self._audio_since_state_reset:.1f}s)"
+                    )
+                    self.reset_states()
 
         # Force segment if max duration reached — backtrack to find best split point
         if self._speech_samples >= self.max_speech_samples:
@@ -311,6 +366,8 @@ class VADProcessor:
         self._speech_samples = remain_samples
         self._is_speaking = True
         self._silence_counter = 0
+        self._was_trimmed = False
+        self._buffer_epoch += 1
 
         return segment
 
@@ -343,6 +400,9 @@ class VADProcessor:
         self._is_speaking = False
         self._silence_counter = 0
         self._was_trimmed = False
+        self._pre_buffer.clear()
+        self._buffer_epoch += 1
+        self.reset_states()
 
     def peek_buffer(self):
         """Read current speech buffer without flushing. Returns (audio, duration) or None."""
@@ -352,16 +412,57 @@ class VADProcessor:
         duration = self._speech_samples / self.sample_rate
         return audio, duration
 
-    def trim_front(self, n_samples: int):
-        """Remove first n_samples from the speech buffer."""
+    def peek_buffer_with_epoch(self) -> tuple[np.ndarray, int]:
+        """Read a copy of the current speech buffer together with its monotonic epoch."""
+        if not self._speech_buffer or not self._is_speaking:
+            return np.array([], dtype=np.float32), self._buffer_epoch
+        audio = np.concatenate(self._speech_buffer).copy()
+        return audio, self._buffer_epoch
+
+    def trim_front(
+        self,
+        seconds: float,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Remove leading audio from the speech buffer.
+
+        Accepts duration in seconds per the shared cross-module contract. For
+        backward compatibility with legacy callers passing an integer sample
+        count (well beyond plausible VAD buffer durations in seconds), large
+        integers are interpreted as sample counts.
+
+        If expected_epoch is provided and does not match self._buffer_epoch,
+        the buffer is left untouched and False is returned.
+        """
+        if expected_epoch is not None and expected_epoch != self._buffer_epoch:
+            log.debug(
+                f"trim_front skipped: epoch mismatch "
+                f"(expected={expected_epoch}, current={self._buffer_epoch})"
+            )
+            return False
+        if seconds <= 0 or not self._speech_buffer:
+            return False
+
+        max_duration_sec = max(60.0, (self.max_speech_samples / self.sample_rate) * 2.0)
+        if (
+            isinstance(seconds, int)
+            and not isinstance(seconds, bool)
+            and seconds > max_duration_sec
+        ):
+            n_samples = seconds
+        else:
+            n_samples = int(round(seconds * self.sample_rate))
+
         if n_samples <= 0:
-            return
+            return False
+
         removed = 0
         while self._speech_buffer and removed < n_samples:
             chunk = self._speech_buffer[0]
             if removed + len(chunk) <= n_samples:
                 self._speech_buffer.pop(0)
-                self._confidence_history.pop(0)
+                if self._confidence_history:
+                    self._confidence_history.pop(0)
                 removed += len(chunk)
             else:
                 # Partial trim of first chunk
@@ -369,8 +470,13 @@ class VADProcessor:
                 self._speech_buffer[0] = chunk[-keep:]
                 removed = n_samples
         self._speech_samples = sum(len(b) for b in self._speech_buffer)
-        self._was_trimmed = True
-        log.debug(f"trim_front: removed {removed} samples, remaining {self._speech_samples / self.sample_rate:.2f}s")
+        if removed > 0:
+            self._was_trimmed = True
+        log.debug(
+            f"trim_front: removed {removed} samples, "
+            f"remaining {self._speech_samples / self.sample_rate:.2f}s"
+        )
+        return removed > 0
 
     def force_flush(self):
         """Flush buffer regardless of min_speech_samples."""

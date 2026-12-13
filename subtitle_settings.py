@@ -3,12 +3,14 @@ Subtitle window settings dialog.
 Configures text lines, background, alignment for the subtitle window.
 """
 
+import copy
 import os
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 from PyQt6.QtGui import QColor, QFontDatabase
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -29,10 +31,52 @@ from PyQt6.QtWidgets import (
 )
 
 from dialogs import available_screen_height, make_scroll_area
-from i18n import t, LANGUAGES
-from subtitle_window import DEFAULT_SUBTITLE_WIN_SETTINGS
+from i18n import t, TARGET_LANGUAGES, normalize_lang_code
+from subtitle_window import (
+    DEFAULT_SUBTITLE_WIN_SETTINGS,
+    _DEFAULT_CJK_FONT,
+    _DEFAULT_TARGET_LANG,
+    _is_traditional_chinese_locale,
+)
 
 _PROJECT_DIR = Path(__file__).parent
+_RUNTIME_STATE_KEYS = ("enabled", "window_x", "window_y")
+
+
+def _resolve_default_cjk_font(target_lang: str | None = None) -> str:
+    """Resolve locale/target-aware default CJK font from installed families."""
+    prefer_tc = (
+        normalize_lang_code(target_lang) == "zh-tw"
+        if target_lang
+        else _is_traditional_chinese_locale()
+    )
+    if prefer_tc:
+        candidates = (
+            "Microsoft JhengHei",
+            "Microsoft JhengHei UI",
+            "PingFang TC",
+            "Noto Sans TC",
+            "Microsoft YaHei",
+            "Segoe UI",
+        )
+    else:
+        candidates = (
+            "Microsoft YaHei",
+            "Microsoft YaHei UI",
+            "Microsoft JhengHei",
+            "PingFang SC",
+            "Noto Sans SC",
+            "Segoe UI",
+        )
+    if QApplication.instance() is not None:
+        try:
+            installed = set(QFontDatabase.families())
+            for name in candidates:
+                if name in installed:
+                    return name
+        except Exception:
+            pass
+    return candidates[0]
 
 
 class _ColorButton(QPushButton):
@@ -151,11 +195,16 @@ class LineEditDialog(QDialog):
         self._lang_label = QLabel(t("subwin_target_lang"))
         grid.addWidget(self._lang_label, r, 0)
         self._lang_combo = QComboBox()
-        for code, native in LANGUAGES:
-            if code == "auto":
-                continue
+        for code, native in TARGET_LANGUAGES:
             self._lang_combo.addItem(f"{code} - {native}", code)
-        idx = self._lang_combo.findData(self._cfg.get("lang", "zh"))
+        saved_lang = self._cfg.get("lang", _DEFAULT_TARGET_LANG)
+        idx = self._lang_combo.findData(saved_lang)
+        if idx < 0 and saved_lang:
+            norm = normalize_lang_code(saved_lang)
+            for i in range(self._lang_combo.count()):
+                if normalize_lang_code(self._lang_combo.itemData(i) or "") == norm:
+                    idx = i
+                    break
         if idx >= 0:
             self._lang_combo.setCurrentIndex(idx)
         grid.addWidget(self._lang_combo, r, 1)
@@ -164,8 +213,17 @@ class LineEditDialog(QDialog):
 
         grid.addWidget(QLabel(t("subwin_font")), r, 0)
         self._font_combo = QComboBox()
-        self._font_combo.addItems(QFontDatabase.families())
-        idx = self._font_combo.findText(self._cfg.get("font_family", "Microsoft YaHei"))
+        families = list(QFontDatabase.families())
+        if "Microsoft JhengHei" not in families:
+            families.insert(0, "Microsoft JhengHei")
+        saved_font = (self._cfg.get("font_family") or "").strip()
+        target_font = saved_font or _resolve_default_cjk_font(
+            self._cfg.get("lang") if self._cfg.get("type") == "translation" else None
+        )
+        if target_font and target_font not in families:
+            families.insert(0, target_font)
+        self._font_combo.addItems(families)
+        idx = self._font_combo.findText(target_font)
         if idx >= 0:
             self._font_combo.setCurrentIndex(idx)
         grid.addWidget(self._font_combo, r, 1)
@@ -304,7 +362,7 @@ class LineEditDialog(QDialog):
             "animation_duration": self._anim_duration_spin.value(),
         }
         if cfg["type"] == "translation":
-            cfg["lang"] = self._lang_combo.currentData() or "zh"
+            cfg["lang"] = self._lang_combo.currentData() or _DEFAULT_TARGET_LANG
         return cfg
 
 
@@ -315,26 +373,75 @@ class SubtitleSettingsWidget(QWidget):
 
     def __init__(self, current_settings=None, parent=None):
         super().__init__(parent)
-        self._settings = {**DEFAULT_SUBTITLE_WIN_SETTINGS, **(current_settings or {})}
+        self._settings = copy.deepcopy(DEFAULT_SUBTITLE_WIN_SETTINGS)
+        if current_settings:
+            self._settings.update(copy.deepcopy(current_settings))
         self._debounce_timer = QTimer(self)
         self._debounce_timer.setSingleShot(True)
         self._debounce_timer.setInterval(200)
         self._debounce_timer.timeout.connect(self._emit_settings)
         self._build_ui()
 
+    def sync_runtime_state(self, state: dict):
+        """Sync runtime window keys (enabled/window_x/window_y) without triggering emits."""
+        if not isinstance(state, dict):
+            return
+        for key in _RUNTIME_STATE_KEYS:
+            if key in state:
+                self._settings[key] = state[key]
+
     def update_settings(self, settings: dict):
-        self._settings = {**DEFAULT_SUBTITLE_WIN_SETTINGS, **(settings or {})}
-        self._spacing_spin.setValue(self._settings.get("line_spacing", 8))
-        self._width_spin.setValue(self._settings.get("window_width", 1000))
-        self._bg_color_btn.set_color(self._settings.get("bg_color", "#000000"))
-        self._bg_opacity_spin.setValue(round(self._settings.get("bg_opacity", 0) / 255 * 100))
-        self._border_radius_spin.setValue(self._settings.get("border_radius", 8))
-        self._win_bg_image_edit.setText(self._settings.get("bg_image", ""))
-        self._auto_hide_spin.setValue(self._settings.get("auto_hide_timeout", 0))
-        idx = self._hide_anim_combo.findData(self._settings.get("auto_hide_animation", "fade"))
-        if idx >= 0:
-            self._hide_anim_combo.setCurrentIndex(idx)
-        self._hide_duration_spin.setValue(self._settings.get("auto_hide_duration", 300))
+        preserved = {
+            k: self._settings[k]
+            for k in _RUNTIME_STATE_KEYS
+            if k in self._settings
+        }
+        merged = copy.deepcopy(DEFAULT_SUBTITLE_WIN_SETTINGS)
+        merged.update(preserved)
+        if settings:
+            merged.update(copy.deepcopy(settings))
+        self._settings = merged
+
+        controls = (
+            self._spacing_spin,
+            self._width_spin,
+            self._bg_color_btn,
+            self._bg_opacity_spin,
+            self._border_radius_spin,
+            self._win_bg_image_edit,
+            self._auto_hide_spin,
+            self._hide_anim_combo,
+            self._hide_duration_spin,
+            self._click_through_check,
+        )
+        for ctrl in controls:
+            ctrl.blockSignals(True)
+        try:
+            self._spacing_spin.setValue(self._settings.get("line_spacing", 8))
+            self._width_spin.setValue(self._settings.get("window_width", 1000))
+            self._bg_color_btn.set_color(self._settings.get("bg_color", "#000000"))
+            self._bg_opacity_spin.setValue(
+                round(self._settings.get("bg_opacity", 0) / 255 * 100)
+            )
+            self._border_radius_spin.setValue(self._settings.get("border_radius", 8))
+            self._win_bg_image_edit.setText(self._settings.get("bg_image", ""))
+            self._auto_hide_spin.setValue(self._settings.get("auto_hide_timeout", 0))
+            idx = self._hide_anim_combo.findData(
+                self._settings.get("auto_hide_animation", "fade")
+            )
+            if idx >= 0:
+                self._hide_anim_combo.setCurrentIndex(idx)
+            self._hide_duration_spin.setValue(
+                self._settings.get("auto_hide_duration", 300)
+            )
+            self._click_through_check.setChecked(
+                bool(self._settings.get("click_through", False))
+            )
+        finally:
+            for ctrl in controls:
+                ctrl.blockSignals(False)
+
+        self._update_win_bg_controls_state()
         self._refresh_lines_list()
 
     def _build_ui(self):
@@ -488,8 +595,14 @@ class SubtitleSettingsWidget(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if ret == QMessageBox.StandardButton.Yes:
-            self._settings = dict(DEFAULT_SUBTITLE_WIN_SETTINGS)
-            self.update_settings(self._settings)
+            preserved = {
+                k: self._settings[k]
+                for k in _RUNTIME_STATE_KEYS
+                if k in self._settings
+            }
+            reset_cfg = copy.deepcopy(DEFAULT_SUBTITLE_WIN_SETTINGS)
+            reset_cfg.update(preserved)
+            self.update_settings(reset_cfg)
             self._schedule_emit()
 
     def _on_win_bg_image_change(self):
@@ -509,8 +622,8 @@ class SubtitleSettingsWidget(QWidget):
             enabled = cfg.get("enabled", True)
             label = t("subwin_original") if line_type == "original" else t("subwin_translation")
             if line_type == "translation":
-                label += f" ({cfg.get('lang', 'zh')})"
-            font = cfg.get("font_family", "Microsoft YaHei")
+                label += f" ({cfg.get('lang', _DEFAULT_TARGET_LANG)})"
+            font = cfg.get("font_family", _DEFAULT_CJK_FONT)
             size = cfg.get("font_size", 24)
             color = cfg.get("color", "#FFF")
             align = cfg.get("align", "center")
@@ -554,7 +667,7 @@ class SubtitleSettingsWidget(QWidget):
             "type": "translation",
             "lang": "en",
             "enabled": True,
-            "font_family": "Microsoft YaHei",
+            "font_family": _resolve_default_cjk_font(),
             "font_size": 24,
             "color": "#FFFFFF",
             "opacity": 255,
@@ -625,11 +738,11 @@ class SubtitleSettingsWidget(QWidget):
             "lines": self._settings.get("lines", DEFAULT_SUBTITLE_WIN_SETTINGS["lines"]),
         }
         self._settings.update(s)
-        self.settings_changed.emit(self._settings)
+        self.settings_changed.emit(copy.deepcopy(self._settings))
 
     def get_settings(self) -> dict:
         self._emit_settings()
-        return dict(self._settings)
+        return copy.deepcopy(self._settings)
 
 
 class SubtitleSettingsDialog(QDialog):

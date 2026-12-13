@@ -46,12 +46,29 @@ if errorlevel 1 (
     exit /b 1
 )
 
-:: Check venv
+:: Check venv and verify previous installation completed cleanly
+if not exist ".venv\Scripts\python.exe" (
+    echo.
+    echo [WARN] Virtual environment not found. Running install.bat...
+    goto run_install
+)
 if not exist ".venv\Scripts\pip.exe" (
     echo.
-    echo Virtual environment not found, running install.bat...
-    call install.bat
-    exit /b %errorlevel%
+    echo [WARN] Virtual environment pip not found. Running install.bat...
+    goto run_install
+)
+if not exist ".venv\.livetranslate-ready" (
+    echo.
+    echo [WARN] Previous setup is incomplete: .venv\.livetranslate-ready is missing.
+    echo Please finish installation first; running install.bat...
+    goto run_install
+)
+.venv\Scripts\python.exe -c "import sys, torch, torchaudio; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 12) else 1)" >nul 2>&1
+if errorlevel 1 (
+    echo.
+    echo [WARN] Virtual environment is missing PyTorch or uses an unsupported Python version.
+    echo Running install.bat to repair the environment...
+    goto run_install
 )
 
 :: Update dependencies
@@ -97,3 +114,8 @@ echo.
 echo Double-click start.bat to launch.
 echo.
 pause
+exit /b 0
+
+:run_install
+call install.bat
+exit /b %errorlevel%

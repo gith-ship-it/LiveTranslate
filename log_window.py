@@ -1,3 +1,4 @@
+import html
 import logging
 from PyQt6.QtWidgets import (
     QWidget,
@@ -19,9 +20,22 @@ class QLogHandler(logging.Handler):
         super().__init__()
         self._signal = signal
 
+    def close(self):
+        self._signal = None
+        super().close()
+
     def emit(self, record):
-        msg = self.format(record)
-        self._signal.emit(msg, record.levelno)
+        sig = self._signal
+        if sig is None:
+            return
+        try:
+            msg = self.format(record)
+            sig.emit(msg, record.levelno)
+        except RuntimeError:
+            # Qt receiver/LogWindow was already destroyed during shutdown
+            self._signal = None
+        except Exception:
+            self.handleError(record)
 
 
 class LogWindow(QWidget):
@@ -75,6 +89,7 @@ class LogWindow(QWidget):
             "%(asctime)s [%(levelname)s] %(name)s: %(message)s", datefmt="%H:%M:%S"
         )
         handler.setFormatter(fmt)
+        self.destroyed.connect(lambda _obj=None, h=handler: h.close())
         return handler
 
     @pyqtSlot(str, int)
@@ -98,7 +113,10 @@ class LogWindow(QWidget):
         elif "Speech segment" in msg:
             color = "#ce9178"
 
-        self._text.append(f'<span style="color:{color}">{msg}</span>')
+        escaped = html.escape(msg).replace("\n", "<br>")
+        self._text.append(
+            f'<span style="color:{color}; white-space:pre-wrap;">{escaped}</span>'
+        )
 
         if self._auto_scroll.isChecked():
             self._text.moveCursor(QTextCursor.MoveOperation.End)

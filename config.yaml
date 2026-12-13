@@ -35,14 +35,14 @@ asr:
 translation:
   # OpenAI-compatible API settings
   api_base: "http://127.0.0.1:1234/v1"
-  api_key: "sk-lm-tHzDfNGm:dgxlip7eebn3HIMxivqN"
+  api_key: ""
   model: "hunyuan-mt-chimera-7b"
-  # Target language for translation
+  # Target language for translation (e.g. zh-TW, zh, en, ja)
   target_language: "zh"
   # Source language hint (auto = detect from ASR)
   source_language: "auto"
   # Context window size (number of recent translations to include)
-  context_window: 10
+  context_window: 0
   # Max tokens for translation response
   max_tokens: 256
   # Temperature

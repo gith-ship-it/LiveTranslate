@@ -4,6 +4,8 @@ import struct
 import httpx
 import numpy as np
 
+from asr_client import ASRWorkerError, ASRWorkerExited, ASRWorkerTimeout
+
 log = logging.getLogger("LiveTranslate.ASR.Remote")
 
 
@@ -17,6 +19,7 @@ class RemoteASREngine:
     def __init__(self, server_url="http://127.0.0.1:8765", timeout=30.0):
         self._url = server_url.rstrip("/") + "/transcribe"
         self._health_url = server_url.rstrip("/") + "/health"
+        self._status = "starting"
         # trust_env=False bypasses the system / HTTP(S)_PROXY: the URL points
         # straight at a LAN/localhost server, and routing localhost through a proxy
         # returns a non-JSON error page instead of connecting. Bound the connect
@@ -32,10 +35,16 @@ class RemoteASREngine:
             r.raise_for_status()
             info = r.json()
         except Exception as e:
+            self._status = "failed"
+            try:
+                self._client.close()
+            except Exception:
+                pass
             raise ConnectionError(
                 f"Cannot reach remote ASR server at {server_url}: {e}. "
                 f"Make sure asr_server.py is running and the URL is correct."
             ) from e
+        self._status = "ready"
         log.info(f"Connected to remote ASR server: {info}")
 
     # --- ASRClient-compatible shim ----------------------------------------
@@ -45,18 +54,22 @@ class RemoteASREngine:
 
     @property
     def status(self) -> str:
-        return "ready"
+        return self._status
 
     @property
-    def pid(self):
+    def pid(self) -> int | None:
         # No worker process; a None pid makes the memory monitor and worker-recycle
         # logic skip this engine.
         return None
 
-    def shutdown(self):
+    @property
+    def worker_pid(self) -> int | None:
+        return None
+
+    def shutdown(self, timeout: float | None = None):
         self.unload()
 
-    def terminate(self):
+    def terminate(self, timeout: float | None = None):
         self.unload()
 
     def set_input_padding(self, pad_seconds):
@@ -73,15 +86,23 @@ class RemoteASREngine:
         return True
 
     def unload(self):
-        self._client.close()
+        if self._status == "stopped":
+            return
+        self._status = "stopped"
+        try:
+            self._client.close()
+        except Exception:
+            pass
         log.info("Remote ASR connection closed")
 
     def transcribe(
         self, audio: np.ndarray, word_timestamps: bool = False, **kwargs
     ) -> dict | None:
         """Send audio to remote server and return transcription."""
-        if audio.dtype != np.float32:
-            audio = audio.astype(np.float32)
+        if self._status != "ready":
+            raise ASRWorkerExited(f"Remote ASR engine is not ready: {self._status}")
+
+        audio = np.ascontiguousarray(audio, dtype=np.float32)
 
         # Build request: [lang_len: uint32][language: bytes][audio: float32 bytes]
         lang_str = (self.language or "").encode("utf-8")
@@ -92,9 +113,29 @@ class RemoteASREngine:
             r = self._client.post(self._url, content=payload)
             r.raise_for_status()
             data = r.json()
-        except Exception as e:
+        except httpx.TimeoutException as e:
+            log.error(f"Remote ASR request timed out: {e}")
+            raise ASRWorkerTimeout(f"Remote ASR request timed out: {e}") from e
+        except httpx.HTTPStatusError as e:
+            status_code = e.response.status_code if e.response is not None else "unknown"
+            log.error(f"Remote ASR HTTP error ({status_code}): {e}")
+            raise ASRWorkerError(
+                {"message": f"Remote ASR HTTP {status_code}: {e}", "recoverable": True}
+            ) from e
+        except (httpx.HTTPError, RuntimeError, ValueError) as e:
             log.error(f"Remote ASR request failed: {e}")
-            return None
+            raise ASRWorkerError(
+                {"message": f"Remote ASR request failed: {e}", "recoverable": True}
+            ) from e
+
+        if not isinstance(data, dict):
+            log.error(f"Remote ASR returned invalid payload type: {type(data).__name__}")
+            raise ASRWorkerError(
+                {
+                    "message": f"Remote ASR returned invalid payload: {type(data).__name__}",
+                    "recoverable": True,
+                }
+            )
 
         text = data.get("text")
         if not text:

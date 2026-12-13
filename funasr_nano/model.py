@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import os
 import random
@@ -125,7 +126,7 @@ class FunASRNano(nn.Module):
                 ctc_tokenizer_class = tables.tokenizer_classes.get(ctc_tokenizer)
                 ctc_tokenizer = ctc_tokenizer_class(**ctc_tokenizer_conf)
                 self.ctc_tokenizer = ctc_tokenizer
-            assert ctc_tokenizer is not None, f"ctc_tokenizer must be set"
+            assert ctc_tokenizer is not None, "ctc_tokenizer must be set"
 
             ctc_vocab_size = kwargs.get("ctc_vocab_size", 60515)
             ctc_decoder_conf = kwargs.get("ctc_decoder_conf", {})
@@ -523,7 +524,9 @@ class FunASRNano(nn.Module):
                 fbank_beg_idx = fbank_beg[batch_idx, turn_id].item()
                 if fbank_beg_idx > 0:
                     speech_token_len = fake_token_len[batch_idx, turn_id]
-                    speech_token = adaptor_out[speech_idx, :speech_token_len, :]
+                    speech_token = adaptor_out[speech_idx, :speech_token_len, :].to(
+                        inputs_embeds.dtype
+                    )
 
                     try:
                         inputs_embeds[
@@ -538,7 +541,9 @@ class FunASRNano(nn.Module):
                             f"batch_idx: {batch_idx}, inputs_embeds: {inputs_embeds.shape}, fbank_beg_idx: {fbank_beg_idx}, speech_token_len: {speech_token_len}, adaptor_out: {adaptor_out.shape}, adaptor_out_lens: {adaptor_out_lens}, fake_token_len: {fake_token_len}, speech_lengths: {speech_lengths}"
                         )
                         speech_token_len = adaptor_out_lens[speech_idx].item()
-                        speech_token = adaptor_out[speech_idx, :speech_token_len, :]
+                        speech_token = adaptor_out[speech_idx, :speech_token_len, :].to(
+                            inputs_embeds.dtype
+                        )
                         inputs_embeds[
                             batch_idx,
                             fbank_beg_idx : fbank_beg_idx + speech_token_len,
@@ -551,7 +556,7 @@ class FunASRNano(nn.Module):
     def get_prompt(self, hotwords: list[str], language: str = None, itn: bool = True):
         if len(hotwords) > 0:
             hotwords = ", ".join(hotwords)
-            prompt = f"请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n"
+            prompt = "请结合上下文信息，更加准确地完成语音转写任务。如果没有相关信息，我们会留空。\n\n\n**上下文信息：**\n\n\n"
             prompt += f"热词列表：[{hotwords}]\n"
         else:
             prompt = ""
@@ -580,6 +585,17 @@ class FunASRNano(nn.Module):
                 },
                 {"role": "assistant", "content": "null"},
             ]
+        elif hasattr(data, "__array__"):
+            return [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {
+                    "role": "user",
+                    "content": f"{prompt}<|startofspeech|>!!<|endofspeech|>",
+                    "audio": torch.as_tensor(data, dtype=torch.float32),
+                },
+                {"role": "assistant", "content": "null"},
+            ]
+        raise TypeError(f"Unsupported FunASRNano input type: {type(data).__name__}")
 
     def inference(
         self,
@@ -645,23 +661,63 @@ class FunASRNano(nn.Module):
                 text = self.ctc_tokenizer.decode(token_int)
                 ctc_results.append({"key": key[i], "text": text, "ctc_logits": x})
 
-        llm_dtype = kwargs.get("llm_dtype", "fp32")
-        if llm_dtype == "fp32":
+        device_type = torch.device(kwargs.get("device", "cuda")).type
+        default_llm_dtype = (
+            self.llm_dtype
+            if device_type in ("cuda", "xpu", "mps") and self.llm_dtype in dtype_map
+            else "fp32"
+        )
+        llm_dtype = kwargs.get("llm_dtype")
+        if llm_dtype is None:
+            if kwargs.get("bf16", False):
+                llm_dtype = "bf16"
+            elif kwargs.get("fp16", False):
+                llm_dtype = "fp16"
+            else:
+                llm_dtype = default_llm_dtype
+        elif llm_dtype == "fp32":
             llm_dtype = "fp16" if kwargs.get("fp16", False) else llm_dtype
             llm_dtype = "bf16" if kwargs.get("bf16", False) else llm_dtype
 
-        device_type = torch.device(kwargs.get("device", "cuda")).type
-        with torch.autocast(
-            device_type=device_type if device_type in ["cuda", "xpu", "mps"] else "cpu",
-            enabled=True if llm_dtype != "fp32" else False,
-            dtype=dtype_map[llm_dtype],
-        ):
+        target_dtype = dtype_map[llm_dtype]
+        autocast_ctx = (
+            torch.autocast(
+                device_type=device_type if device_type in ["cuda", "xpu", "mps"] else "cpu",
+                enabled=True,
+                dtype=target_dtype,
+            )
+            if llm_dtype != "fp32"
+            else contextlib.nullcontext()
+        )
+        with autocast_ctx:
             label = contents["assistant"][-1]
-            self.llm = self.llm.to(dtype_map[llm_dtype])
-            inputs_embeds = inputs_embeds.to(dtype_map[llm_dtype])
+            first_param = next(self.llm.parameters(), None)
+            if first_param is None or first_param.dtype != target_dtype:
+                self.llm = self.llm.to(target_dtype)
+            if inputs_embeds.dtype != target_dtype:
+                inputs_embeds = inputs_embeds.to(target_dtype)
             llm_kwargs = kwargs.get("llm_kwargs", {})
             if not kwargs.get("teacherforcing", False):
+                # data_load_speech() builds attention_mask for input_ids (source + placeholder target),
+                # which is 2+ tokens longer than source_ids used for inference inputs_embeds.
                 attention_mask = batch.get("attention_mask", None)
+                if (
+                    attention_mask is not None
+                    and attention_mask.ndim >= 2
+                    and attention_mask.shape[0] == inputs_embeds.shape[0]
+                    and attention_mask.shape[1] >= inputs_embeds.shape[1]
+                ):
+                    attention_mask = (
+                        attention_mask[:, : inputs_embeds.shape[1]]
+                        .clamp(min=0)
+                        .to(dtype=torch.long, device=inputs_embeds.device)
+                    )
+                else:
+                    attention_mask = torch.ones(
+                        inputs_embeds.shape[:2],
+                        dtype=torch.long,
+                        device=inputs_embeds.device,
+                    )
                 generated_ids = self.llm.generate(
                     inputs_embeds=inputs_embeds,
                     attention_mask=attention_mask,

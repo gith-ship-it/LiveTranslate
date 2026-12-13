@@ -30,9 +30,23 @@ from PyQt6.QtWidgets import (
 )
 
 from model_manager import download_asr, download_silero
-from i18n import t, get_lang
+import i18n
+from i18n import t, is_china_mainland_locale
 
 log = logging.getLogger("LiveTranslate.Dialogs")
+
+
+def _is_traditional_chinese_locale() -> bool:
+    """Return True when active locale is Traditional Chinese (zh_TW/zh_HK/zh_MO)."""
+    if is_china_mainland_locale():
+        return False
+    try:
+        loc = i18n._get_system_locale_name()
+        if loc:
+            return i18n._is_chinese_locale(loc)
+    except Exception:
+        pass
+    return False
 
 
 def available_screen_height(widget: QWidget) -> int:
@@ -99,24 +113,54 @@ class _StderrCapture:
     def __init__(self, callback, original):
         self._cb = callback
         self._orig = original
+        self._active = True
+
+    def close(self):
+        self._active = False
+        self._cb = None
 
     def write(self, text):
         if self._orig:
-            self._orig.write(text)
+            try:
+                self._orig.write(text)
+            except Exception:
+                pass
         if not text:
-            return
+            return 0
+        if not self._active or self._cb is None:
+            return len(text)
         cleaned = _ANSI_RE.sub("", text)
         for line in cleaned.splitlines():
             line = line.strip()
             if line:
-                self._cb(line)
+                cb = self._cb
+                if cb is None or not self._active:
+                    break
+                try:
+                    cb(line)
+                except RuntimeError:
+                    # Target Qt widget was already destroyed
+                    self._active = False
+                    self._cb = None
+                    break
+                except Exception:
+                    pass
+        return len(text)
 
     def flush(self):
         if self._orig:
-            self._orig.flush()
+            try:
+                self._orig.flush()
+            except Exception:
+                pass
 
     def isatty(self):
         return False
+
+    def __getattr__(self, name):
+        if self._orig is not None:
+            return getattr(self._orig, name)
+        raise AttributeError(name)
 
 
 class _ModelLoadDialog(QDialog):
@@ -137,6 +181,9 @@ class _ModelLoadDialog(QDialog):
             | Qt.WindowType.MSWindowsFixedSizeDialogHint
         )
 
+        self._loading = True
+        self._handler_removed = False
+
         layout = QVBoxLayout(self)
         self._label = QLabel(message)
         self._label.setWordWrap(True)
@@ -144,6 +191,7 @@ class _ModelLoadDialog(QDialog):
 
         self._log_view = QTextEdit()
         self._log_view.setReadOnly(True)
+        self._log_view.document().setMaximumBlockCount(1000)
         self._log_view.setFont(QFont("Consolas", 8))
         self._log_view.setStyleSheet(
             "background: #1e1e2e; color: #cdd6f4; border: 1px solid #444;"
@@ -161,9 +209,39 @@ class _ModelLoadDialog(QDialog):
             self._log_view.verticalScrollBar().maximum()
         )
 
+    def keyPressEvent(self, event):
+        if self._loading and event.key() == Qt.Key.Key_Escape:
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
+    def reject(self):
+        if self._loading:
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._loading:
+            event.ignore()
+            return
+        self._cleanup()
+        super().closeEvent(event)
+
+    def accept(self):
+        self._loading = False
+        super().accept()
+
+    def _cleanup(self):
+        if not self._handler_removed:
+            self._handler_removed = True
+            logging.getLogger().removeHandler(self._log_handler)
+
     def done(self, result):
-        logging.getLogger().removeHandler(self._log_handler)
-        super().done(result)
+        self._loading = False
+        try:
+            self._cleanup()
+        finally:
+            super().done(result)
 
 
 class SetupWizardDialog(QDialog):
@@ -194,12 +272,13 @@ class SetupWizardDialog(QDialog):
                 t("hub_huggingface_full"),
             ]
         )
-        # Default source by system language: Chinese -> ModelScope, others -> HuggingFace
-        _sys_lang = get_lang()
-        self._hub_combo.setCurrentIndex(0 if _sys_lang == "zh" else 1)
+        # Default source by locale: Mainland/SG Simplified Chinese -> ModelScope,
+        # Taiwan/HK/MO Traditional Chinese and all other locales -> HuggingFace
+        _is_mainland = is_china_mainland_locale()
+        self._hub_combo.setCurrentIndex(0 if _is_mainland else 1)
         log.info(
-            f"Default hub by lang: {_sys_lang} -> "
-            f"{'ms (ModelScope)' if _sys_lang == 'zh' else 'hf (HuggingFace)'}"
+            f"Default hub by locale (mainland_cn={_is_mainland}): "
+            f"{'ms (ModelScope)' if _is_mainland else 'hf (HuggingFace)'}"
         )
         hub_layout.addWidget(self._hub_combo)
         layout.addWidget(hub_group)
@@ -235,18 +314,79 @@ class SetupWizardDialog(QDialog):
         layout.addWidget(self._log_view)
 
         self._error = None
+        self._download_thread = None
+        self._orig_stderr = None
+        self._stderr_capture = None
+        self._log_handler_attached = False
+        self._poll_timer = None
+        self._completing = False
+        self._accept_timer = QTimer(self)
+        self._accept_timer.setSingleShot(True)
+        self._accept_timer.setInterval(500)
+        self._accept_timer.timeout.connect(self.accept)
+
         self._log_signal.connect(self._append_log)
         self._log_handler = _LogCapture(self._log_signal.emit)
 
         # Auto-start countdown
         self._countdown = 15
-        self._auto_timer = QTimer()
+        self._auto_timer = QTimer(self)
         self._auto_timer.setInterval(1000)
         self._auto_timer.timeout.connect(self._tick_countdown)
         self._auto_timer.start()
         self._update_btn_countdown()
 
         self._hub_combo.currentIndexChanged.connect(self._reset_countdown)
+
+    def _is_downloading(self) -> bool:
+        return bool(
+            self._completing
+            or (self._download_thread is not None and self._download_thread.is_alive())
+        )
+
+    def _restore_capture(self):
+        if self._poll_timer is not None:
+            self._poll_timer.stop()
+        if self._stderr_capture is not None:
+            self._stderr_capture.close()
+            if sys.stderr is self._stderr_capture and self._orig_stderr is not None:
+                sys.stderr = self._orig_stderr
+            self._stderr_capture = None
+            self._orig_stderr = None
+        if self._log_handler_attached:
+            logging.getLogger().removeHandler(self._log_handler)
+            self._log_handler_attached = False
+
+    def keyPressEvent(self, event):
+        if self._is_downloading() and event.key() == Qt.Key.Key_Escape:
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
+    def reject(self):
+        if self._is_downloading():
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._is_downloading():
+            event.ignore()
+            return
+        try:
+            self._auto_timer.stop()
+            self._accept_timer.stop()
+            self._restore_capture()
+        finally:
+            super().closeEvent(event)
+
+    def done(self, result):
+        self._completing = False
+        try:
+            self._auto_timer.stop()
+            self._accept_timer.stop()
+            self._restore_capture()
+        finally:
+            super().done(result)
 
     def _update_btn_countdown(self):
         self._download_btn.setText(
@@ -296,17 +436,24 @@ class SetupWizardDialog(QDialog):
         hub = "ms" if self._hub_combo.currentIndex() == 0 else "hf"
         self._proxy = self._download_proxy()
 
+        self._restore_capture()
         logging.getLogger().addHandler(self._log_handler)
+        self._log_handler_attached = True
         self._orig_stderr = sys.stderr
-        sys.stderr = _StderrCapture(self._log_signal.emit, self._orig_stderr)
+        self._stderr_capture = _StderrCapture(self._log_signal.emit, self._orig_stderr)
+        sys.stderr = self._stderr_capture
 
         self._error = None
-        self._download_thread = threading.Thread(
-            target=self._download_worker, args=(hub, self._proxy), daemon=True
-        )
-        self._download_thread.start()
+        try:
+            self._download_thread = threading.Thread(
+                target=self._download_worker, args=(hub, self._proxy), daemon=True
+            )
+            self._download_thread.start()
+        except Exception:
+            self._restore_capture()
+            raise
 
-        self._poll_timer = QTimer()
+        self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(200)
         self._poll_timer.timeout.connect(self._check_done)
         self._poll_timer.start()
@@ -320,11 +467,9 @@ class SetupWizardDialog(QDialog):
             log.error(f"Download failed: {e}", exc_info=True)
 
     def _check_done(self):
-        if self._download_thread.is_alive():
+        if self._download_thread is not None and self._download_thread.is_alive():
             return
-        self._poll_timer.stop()
-        sys.stderr = self._orig_stderr
-        logging.getLogger().removeHandler(self._log_handler)
+        self._restore_capture()
 
         if self._error:
             self._append_log(f"\n{t('download_failed').format(error=self._error)}")
@@ -352,10 +497,11 @@ class SetupWizardDialog(QDialog):
             "silence_mode": "auto",
             "silence_duration": 0.8,
             "asr_language": "auto",
-            "target_language": "zh",
+            "target_language": "zh-TW" if _is_traditional_chinese_locale() else "zh",
         }
         _save_settings(settings)
-        QTimer.singleShot(500, self.accept)
+        self._completing = True
+        self._accept_timer.start()
 
 
 class ModelDownloadDialog(QDialog):
@@ -399,11 +545,80 @@ class ModelDownloadDialog(QDialog):
         self._hub = hub
         self._proxy = proxy
         self._error = None
+        self._busy = True
+        self._download_thread = None
+        self._orig_stderr = None
+        self._stderr_capture = None
+        self._log_handler_attached = False
+        self._poll_timer = None
 
         self._log_signal.connect(self._append_log)
         self._log_handler = _LogCapture(self._log_signal.emit)
 
-        QTimer.singleShot(100, self._start_download)
+        self._start_timer = QTimer(self)
+        self._start_timer.setSingleShot(True)
+        self._start_timer.setInterval(100)
+        self._start_timer.timeout.connect(self._start_download)
+        self._start_timer.start()
+
+        self._accept_timer = QTimer(self)
+        self._accept_timer.setSingleShot(True)
+        self._accept_timer.setInterval(500)
+        self._accept_timer.timeout.connect(self.accept)
+
+    def _is_downloading(self) -> bool:
+        return bool(
+            self._busy
+            or (self._download_thread is not None and self._download_thread.is_alive())
+        )
+
+    def _restore_capture(self):
+        if self._poll_timer is not None:
+            self._poll_timer.stop()
+        if self._stderr_capture is not None:
+            self._stderr_capture.close()
+            if sys.stderr is self._stderr_capture and self._orig_stderr is not None:
+                sys.stderr = self._orig_stderr
+            self._stderr_capture = None
+            self._orig_stderr = None
+        if self._log_handler_attached:
+            logging.getLogger().removeHandler(self._log_handler)
+            self._log_handler_attached = False
+
+    def keyPressEvent(self, event):
+        if self._is_downloading() and event.key() == Qt.Key.Key_Escape:
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
+    def reject(self):
+        if self._is_downloading():
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._is_downloading():
+            event.ignore()
+            return
+        try:
+            self._start_timer.stop()
+            self._accept_timer.stop()
+            self._restore_capture()
+        finally:
+            super().closeEvent(event)
+
+    def accept(self):
+        self._busy = False
+        super().accept()
+
+    def done(self, result):
+        self._busy = False
+        try:
+            self._start_timer.stop()
+            self._accept_timer.stop()
+            self._restore_capture()
+        finally:
+            super().done(result)
 
     def _append_log(self, text):
         self._log_view.append(text)
@@ -412,16 +627,24 @@ class ModelDownloadDialog(QDialog):
         )
 
     def _start_download(self):
+        self._restore_capture()
         logging.getLogger().addHandler(self._log_handler)
+        self._log_handler_attached = True
         self._orig_stderr = sys.stderr
-        sys.stderr = _StderrCapture(self._log_signal.emit, self._orig_stderr)
+        self._stderr_capture = _StderrCapture(self._log_signal.emit, self._orig_stderr)
+        sys.stderr = self._stderr_capture
 
-        self._download_thread = threading.Thread(
-            target=self._download_worker, daemon=True
-        )
-        self._download_thread.start()
+        try:
+            self._download_thread = threading.Thread(
+                target=self._download_worker, daemon=True
+            )
+            self._download_thread.start()
+        except Exception:
+            self._busy = False
+            self._restore_capture()
+            raise
 
-        self._poll_timer = QTimer()
+        self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(200)
         self._poll_timer.timeout.connect(self._check_done)
         self._poll_timer.start()
@@ -456,19 +679,18 @@ class ModelDownloadDialog(QDialog):
             log.error(f"Download failed: {e}", exc_info=True)
 
     def _check_done(self):
-        if self._download_thread.is_alive():
+        if self._download_thread is not None and self._download_thread.is_alive():
             return
-        self._poll_timer.stop()
-        sys.stderr = self._orig_stderr
-        logging.getLogger().removeHandler(self._log_handler)
+        self._restore_capture()
 
         if self._error:
+            self._busy = False
             self._append_log(f"\n{t('download_failed').format(error=self._error)}")
             self._close_btn.show()
             return
 
         self._append_log(f"\n{t('download_complete')}")
-        QTimer.singleShot(500, self.accept)
+        self._accept_timer.start()
 
 
 class ModelEditDialog(QDialog):
@@ -734,8 +956,7 @@ class ModelEditDialog(QDialog):
             result["streaming"] = False
         if self._json_response.isChecked():
             result["json_response"] = True
-        if self._context_turns.value() > 0:
-            result["context_turns"] = self._context_turns.value()
+        result["context_turns"] = int(self._context_turns.value())
         if self._input_price.value() > 0:
             result["input_price"] = self._input_price.value()
         if self._output_price.value() > 0:

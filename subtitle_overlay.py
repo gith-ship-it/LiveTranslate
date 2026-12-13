@@ -1,9 +1,31 @@
 import ctypes
 import os
+import re
+import subprocess
+import sys
+import threading
+import time
 
 import psutil
-from i18n import t, LANGUAGES
-from PyQt6.QtCore import QPoint, QPropertyAnimation, QEasingCurve, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
+import i18n
+from i18n import (
+    t,
+    LANGUAGES,
+    TARGET_LANGUAGES,
+    is_china_mainland_locale,
+    normalize_lang_code,
+)
+from PyQt6.QtCore import (
+    QAbstractAnimation,
+    QPoint,
+    QPropertyAnimation,
+    QEasingCurve,
+    QSize,
+    Qt,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt6.QtGui import QCursor, QFont
 from PyQt6.QtWidgets import (
     QApplication,
@@ -25,6 +47,93 @@ from PyQt6.QtWidgets import (
 
 _GWL_EXSTYLE = -20
 _WS_EX_TRANSPARENT = 0x20
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
+_SWP_CLICKTHROUGH_FLAGS = (
+    _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED
+)
+_WIN32_FUNCS = None
+
+
+def _get_win32_user32():
+    """Return configured (HWND, GetWindowLongW, SetWindowLongW, SetWindowPos) on Windows."""
+    global _WIN32_FUNCS
+    if sys.platform != "win32":
+        return None
+    if _WIN32_FUNCS is not None:
+        return _WIN32_FUNCS or None
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        get_wl = user32.GetWindowLongW
+        get_wl.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_wl.restype = ctypes.c_long
+
+        set_wl = user32.SetWindowLongW
+        set_wl.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        set_wl.restype = ctypes.c_long
+
+        set_wp = user32.SetWindowPos
+        set_wp.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        set_wp.restype = wintypes.BOOL
+        _WIN32_FUNCS = (wintypes.HWND, get_wl, set_wl, set_wp)
+    except Exception:
+        _WIN32_FUNCS = False
+    return _WIN32_FUNCS or None
+
+
+def _set_win32_click_through(hwnd: int, transparent: bool) -> bool:
+    """Apply or clear WS_EX_TRANSPARENT via Win32 with SWP_FRAMECHANGED."""
+    funcs = _get_win32_user32()
+    if not funcs:
+        return False
+    hwnd_type, get_wl, set_wl, set_wp = funcs
+    try:
+        h = hwnd_type(int(hwnd))
+        style = get_wl(h, _GWL_EXSTYLE)
+        if transparent:
+            if style & _WS_EX_TRANSPARENT:
+                return True
+            new_style = style | _WS_EX_TRANSPARENT
+        else:
+            if not (style & _WS_EX_TRANSPARENT):
+                return True
+            new_style = style & ~_WS_EX_TRANSPARENT
+        set_wl(h, _GWL_EXSTYLE, new_style)
+        set_wp(h, None, 0, 0, 0, 0, _SWP_CLICKTHROUGH_FLAGS)
+        return True
+    except Exception:
+        return False
+
+
+def _is_traditional_chinese_locale() -> bool:
+    """Return True when active locale is Traditional Chinese (zh_TW/zh_HK/zh_MO)."""
+    if is_china_mainland_locale():
+        return False
+    try:
+        loc = i18n._get_system_locale_name()
+        if loc:
+            return i18n._is_chinese_locale(loc)
+    except Exception:
+        pass
+    return False
+
+
+_DEFAULT_CJK_FONT = (
+    "Microsoft JhengHei" if _is_traditional_chinese_locale() else "Microsoft YaHei"
+)
 
 DEFAULT_STYLE = {
     "preset": "default",
@@ -33,8 +142,8 @@ DEFAULT_STYLE = {
     "header_color": "#1a1a2e",
     "header_opacity": 230,
     "border_radius": 8,
-    "original_font_family": "Microsoft YaHei",
-    "translation_font_family": "Microsoft YaHei",
+    "original_font_family": _DEFAULT_CJK_FONT,
+    "translation_font_family": _DEFAULT_CJK_FONT,
     "original_font_size": 11,
     "translation_font_size": 14,
     "original_color": "#cccccc",
@@ -255,7 +364,7 @@ class ChatMessage(QWidget):
         """Update translation label with partial streaming text (throttled)."""
         self._pending_streaming = partial_text
         if not hasattr(self, "_streaming_timer"):
-            self._streaming_timer = QTimer()
+            self._streaming_timer = QTimer(self)
             self._streaming_timer.setSingleShot(True)
             self._streaming_timer.setInterval(50)
             self._streaming_timer.timeout.connect(self._flush_streaming)
@@ -385,8 +494,130 @@ _BAR_CSS_TPL = """
 """
 
 
+_CUDA_INDEX_RE = re.compile(r"cuda:(\d+)", re.IGNORECASE)
+_PYNVML_MOD = None  # None = untried, False = unavailable, module = initialized
+_NVIDIA_SMI_AVAILABLE = None  # None = untried, True/False
+
+
+def _query_pynvml(gpu_index: int = 0) -> str | None:
+    """Query GPU VRAM and utilization via pynvml without creating a CUDA context."""
+    global _PYNVML_MOD
+    if _PYNVML_MOD is False:
+        return None
+    if _PYNVML_MOD is None:
+        try:
+            import pynvml  # type: ignore
+
+            pynvml.nvmlInit()
+            _PYNVML_MOD = pynvml
+        except Exception:
+            _PYNVML_MOD = False
+            return None
+    try:
+        count = _PYNVML_MOD.nvmlDeviceGetCount()
+        if count <= 0:
+            return None
+        idx = gpu_index if 0 <= gpu_index < count else 0
+        handle = _PYNVML_MOD.nvmlDeviceGetHandleByIndex(idx)
+        mem = _PYNVML_MOD.nvmlDeviceGetMemoryInfo(handle)
+        used_mb = mem.used / (1024 * 1024)
+        total_mb = mem.total / (1024 * 1024)
+        try:
+            util = _PYNVML_MOD.nvmlDeviceGetUtilizationRates(handle).gpu
+            return f"{used_mb:.0f}/{total_mb:.0f}MB {util}%"
+        except Exception:
+            return f"{used_mb:.0f}/{total_mb:.0f}MB"
+    except Exception:
+        return None
+
+
+def _query_nvidia_smi(gpu_index: int = 0) -> str | None:
+    """Query device-wide GPU VRAM & utilization via nvidia-smi."""
+    global _NVIDIA_SMI_AVAILABLE
+    if _NVIDIA_SMI_AVAILABLE is False:
+        return None
+    try:
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if sys.platform == "win32"
+            else 0
+        )
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.used,memory.total,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            creationflags=creationflags,
+        )
+    except FileNotFoundError:
+        _NVIDIA_SMI_AVAILABLE = False
+        return None
+    except Exception:
+        return None
+
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    _NVIDIA_SMI_AVAILABLE = True
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    line = lines[gpu_index] if 0 <= gpu_index < len(lines) else lines[0]
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 2:
+        return None
+    try:
+        used_mb = float(parts[0])
+        total_mb = float(parts[1])
+    except ValueError:
+        return None
+    if len(parts) >= 3:
+        try:
+            util = float(parts[2])
+            return f"{used_mb:.0f}/{total_mb:.0f}MB {util:.0f}%"
+        except ValueError:
+            pass
+    return f"{used_mb:.0f}/{total_mb:.0f}MB"
+
+
+def _query_torch_cuda_vram(gpu_index: int = 0) -> str | None:
+    """Fallback device-wide VRAM query via torch.cuda.mem_get_info()."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        count = torch.cuda.device_count()
+        if count <= 0:
+            return None
+        idx = gpu_index if 0 <= gpu_index < count else 0
+        free_b, total_b = torch.cuda.mem_get_info(idx)
+        used_mb = (total_b - free_b) / (1024 * 1024)
+        total_mb = total_b / (1024 * 1024)
+        return f"{used_mb:.0f}/{total_mb:.0f}MB"
+    except Exception:
+        return None
+
+
+def _query_gpu_stats(gpu_index: int = 0) -> str:
+    """Query real GPU VRAM usage (pynvml -> nvidia-smi -> torch.cuda.mem_get_info)."""
+    text = _query_pynvml(gpu_index)
+    if text:
+        return text
+    text = _query_nvidia_smi(gpu_index)
+    if text:
+        return text
+    text = _query_torch_cuda_vram(gpu_index)
+    return text or "N/A"
+
+
 class MonitorBar(QWidget):
     """Compact system monitor displayed in the overlay."""
+
+    _gpu_stats_ready = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -455,9 +686,15 @@ class MonitorBar(QWidget):
 
         self._proc = psutil.Process(os.getpid())
         self._proc.cpu_percent(interval=None)  # Prime the counter
+        self._worker_pid_provider = None
+        self._worker_pid = None
+        self._worker_proc = None
         self._cpu = 0
         self._ram_mb = 0.0
         self._gpu_text = "N/A"
+        self._gpu_poll_in_flight = False
+        self._last_gpu_poll = 0.0
+        self._gpu_poll_interval = 2.0
         self._asr_device = ""
         self._asr_count = 0
         self._tl_count = 0
@@ -465,11 +702,54 @@ class MonitorBar(QWidget):
         self._completion_tokens = 0
         self._cost = 0.0
 
+        self._gpu_stats_ready.connect(self._on_gpu_stats_ready)
+
         self._sys_timer = QTimer(self)
         self._sys_timer.timeout.connect(self._update_system)
         self._sys_timer.start(1000)
         self._update_system()
         self._refresh_stats()
+
+    def set_worker_pid_provider(self, provider):
+        """Set callable returning the active ASR worker subprocess PID (or None)."""
+        self._worker_pid_provider = provider
+
+    def _active_gpu_index(self) -> int:
+        m = _CUDA_INDEX_RE.search(self._asr_device or "")
+        return int(m.group(1)) if m else 0
+
+    @pyqtSlot(str)
+    def _on_gpu_stats_ready(self, text: str):
+        self._gpu_poll_in_flight = False
+        self._gpu_text = text
+        self._refresh_stats()
+
+    def _schedule_gpu_poll(self):
+        gpu_idx = self._active_gpu_index()
+        # Fast in-process NVML path when available (no subprocess, no CUDA context)
+        nvml_text = _query_pynvml(gpu_idx)
+        if nvml_text is not None:
+            self._gpu_text = nvml_text
+            return
+
+        now = time.monotonic()
+        if self._gpu_poll_in_flight:
+            return
+        if self._last_gpu_poll > 0.0 and (now - self._last_gpu_poll) < self._gpu_poll_interval:
+            return
+        self._last_gpu_poll = now
+        self._gpu_poll_in_flight = True
+
+        def _poll():
+            text = _query_nvidia_smi(gpu_idx)
+            if not text:
+                text = _query_torch_cuda_vram(gpu_idx) or "N/A"
+            try:
+                self._gpu_stats_ready.emit(text)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_poll, daemon=True).start()
 
     def update_audio(self, rms: float, vad: float, mic_rms=None):
         self._rms_bar.setValue(min(100, int(rms * 500)))
@@ -496,21 +776,47 @@ class MonitorBar(QWidget):
         self._refresh_stats()
 
     def _update_system(self):
+        cpu_count = os.cpu_count() or 1
+        total_cpu = 0.0
+        total_ram_mb = 0.0
         try:
-            self._cpu = int(self._proc.cpu_percent(interval=None) / os.cpu_count())
-            self._ram_mb = self._proc.memory_info().rss / 1024 / 1024
+            total_cpu += self._proc.cpu_percent(interval=None)
+            total_ram_mb += self._proc.memory_info().rss / (1024 * 1024)
         except Exception:
             pass
-        try:
-            import torch
 
-            if torch.cuda.is_available():
-                alloc = torch.cuda.memory_allocated() / 1024 / 1024
-                self._gpu_text = f"{alloc:.0f}MB"
-            else:
-                self._gpu_text = "N/A"
-        except Exception:
-            self._gpu_text = "N/A"
+        worker_pid = None
+        if callable(self._worker_pid_provider):
+            try:
+                worker_pid = self._worker_pid_provider()
+            except Exception:
+                worker_pid = None
+
+        if worker_pid and worker_pid != self._proc.pid:
+            try:
+                if self._worker_proc is None or self._worker_pid != worker_pid:
+                    self._worker_proc = psutil.Process(worker_pid)
+                    self._worker_pid = worker_pid
+                    self._worker_proc.cpu_percent(interval=None)  # Prime worker counter
+                else:
+                    total_cpu += self._worker_proc.cpu_percent(interval=None)
+                total_ram_mb += self._worker_proc.memory_info().rss / (1024 * 1024)
+            except (
+                psutil.NoSuchProcess,
+                psutil.AccessDenied,
+                psutil.ZombieProcess,
+                ValueError,
+                OSError,
+            ):
+                self._worker_proc = None
+                self._worker_pid = None
+        else:
+            self._worker_proc = None
+            self._worker_pid = None
+
+        self._cpu = min(100, int(total_cpu / cpu_count))
+        self._ram_mb = total_ram_mb
+        self._schedule_gpu_poll()
         self._refresh_stats()
 
     def _refresh_stats(self):
@@ -792,9 +1098,7 @@ class DragHandle(QWidget):
         self._target_lang.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
-        for code, native in LANGUAGES:
-            if code == "auto":
-                continue
+        for code, native in TARGET_LANGUAGES:
             self._target_lang.addItem(f"{code} - {native}", code)
         self._target_lang.currentIndexChanged.connect(
             lambda idx: self.target_language_changed.emit(
@@ -819,6 +1123,12 @@ class DragHandle(QWidget):
 
     def set_target_language(self, lang: str):
         idx = self._target_lang.findData(lang)
+        if idx < 0 and lang:
+            norm = normalize_lang_code(lang)
+            for i in range(self._target_lang.count()):
+                if normalize_lang_code(self._target_lang.itemData(i) or "") == norm:
+                    idx = i
+                    break
         if idx >= 0:
             self._target_lang.blockSignals(True)
             self._target_lang.setCurrentIndex(idx)
@@ -1064,34 +1374,35 @@ class SubtitleOverlay(QWidget):
     def _set_click_through(self, enabled: bool):
         self._click_through = enabled
         if not enabled:
-            hwnd = int(self.winId())
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
-            if style & _WS_EX_TRANSPARENT:
-                ctypes.windll.user32.SetWindowLongW(
-                    hwnd, _GWL_EXSTYLE, style & ~_WS_EX_TRANSPARENT
-                )
+            try:
+                _set_win32_click_through(int(self.winId()), False)
+            except Exception:
+                pass
 
     def _check_click_through(self):
         if not self._click_through:
             return
-        cursor = QCursor.pos()
-        local = self.mapFromGlobal(cursor)
-        hwnd = int(self.winId())
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+        try:
+            cursor = QCursor.pos()
+            local = self.mapFromGlobal(cursor)
+            scroll_top = self._scroll.mapTo(self, QPoint(0, 0)).y()
+            in_header = 0 <= local.x() <= self.width() and 0 <= local.y() < scroll_top
+            _set_win32_click_through(int(self.winId()), not in_header)
+        except Exception:
+            pass
 
-        scroll_top = self._scroll.mapTo(self, QPoint(0, 0)).y()
-        in_header = 0 <= local.x() <= self.width() and 0 <= local.y() < scroll_top
-
-        if in_header:
-            if style & _WS_EX_TRANSPARENT:
-                ctypes.windll.user32.SetWindowLongW(
-                    hwnd, _GWL_EXSTYLE, style & ~_WS_EX_TRANSPARENT
-                )
-        else:
-            if not (style & _WS_EX_TRANSPARENT):
-                ctypes.windll.user32.SetWindowLongW(
-                    hwnd, _GWL_EXSTYLE, style | _WS_EX_TRANSPARENT
-                )
+    def _stop_mode_anim(self):
+        anim = self._mode_anim
+        self._mode_anim = None
+        if anim is None:
+            return
+        try:
+            if anim.state() != QAbstractAnimation.State.Stopped:
+                anim.stop()
+            else:
+                anim.deleteLater()
+        except RuntimeError:
+            pass
 
     def _on_mode_changed(self, mode: str):
         compact = mode == "compact"
@@ -1103,8 +1414,7 @@ class SubtitleOverlay(QWidget):
         self.mode_changed.emit(mode)
 
         # Animate window height
-        if self._mode_anim and self._mode_anim.state() != QPropertyAnimation.State.Stopped:
-            self._mode_anim.stop()
+        self._stop_mode_anim()
 
         if compact:
             self._height_before_compact = self.height()
@@ -1116,13 +1426,18 @@ class SubtitleOverlay(QWidget):
         if abs(actual_h - target_h) < 10:
             self.resize(self.width(), target_h)
         else:
-            anim = QPropertyAnimation(self, b"size")
+            anim = QPropertyAnimation(self, b"size", self)
             anim.setDuration(200)
             anim.setStartValue(QSize(self.width(), actual_h))
             anim.setEndValue(QSize(self.width(), target_h))
             anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.finished.connect(
+                lambda a=anim: setattr(self, "_mode_anim", None)
+                if self._mode_anim is a
+                else None
+            )
             self._mode_anim = anim
-            anim.start()
+            anim.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
 
     def set_mode(self, mode: str):
         self._handle.set_mode(mode)
@@ -1272,6 +1587,10 @@ class SubtitleOverlay(QWidget):
 
     def update_asr_device(self, device: str):
         self.update_asr_device_signal.emit(device)
+
+    def set_worker_pid_provider(self, provider):
+        """Forward ASR worker PID provider to the system monitor bar."""
+        self._monitor.set_worker_pid_provider(provider)
 
     def set_target_language(self, lang: str):
         self._handle.set_target_language(lang)

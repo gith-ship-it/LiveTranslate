@@ -32,16 +32,22 @@ class TranscriptWriter:
             if enabled == self._enabled:
                 if enabled and not self._opened:
                     self._open_session_locked()
+                elif not enabled and (self._opened or self._files or self._pending):
+                    self._close_files_locked()
                 return
             self._enabled = enabled
-            if enabled and not self._opened:
-                self._open_session_locked()
+            if enabled:
+                if not self._opened:
+                    self._open_session_locked()
+            else:
+                self._close_files_locked()
 
     def is_enabled(self) -> bool:
         return self._enabled
 
     def session_paths(self) -> dict:
-        return dict(self._paths)
+        with self._lock:
+            return dict(self._paths)
 
     def _open_session_locked(self):
         try:
@@ -81,6 +87,7 @@ class TranscriptWriter:
             return
         with self._lock:
             if not self._enabled:
+                self._pending.pop(msg_id, None)
                 return
             if not self._opened:
                 self._open_session_locked()
@@ -117,16 +124,19 @@ class TranscriptWriter:
         except OSError as e:
             log.warning(f"Transcript write failed ({kind}): {e}")
 
+    def _close_files_locked(self):
+        for fp in self._files.values():
+            if fp is None:
+                continue
+            try:
+                fp.flush()
+                fp.close()
+            except Exception:
+                pass
+        self._files.clear()
+        self._pending.clear()
+        self._opened = False
+
     def close(self):
         with self._lock:
-            for fp in self._files.values():
-                if fp is None:
-                    continue
-                try:
-                    fp.flush()
-                    fp.close()
-                except Exception:
-                    pass
-            self._files.clear()
-            self._pending.clear()
-            self._opened = False
+            self._close_files_locked()

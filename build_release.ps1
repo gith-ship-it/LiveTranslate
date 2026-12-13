@@ -1,4 +1,4 @@
-# LiveTranslate - Portable release builder
+﻿# LiveTranslate - Portable release builder
 # Produces a self-contained zip that runs without a system Python install.
 # First launch uses a bundled uv to fetch Python 3.12 + GPU-aware dependencies.
 
@@ -139,27 +139,148 @@ function Enable-SystemProxy {
 }
 Enable-SystemProxy
 
+$uvOk = $false
+try {
+    $null = & $Uv --version 2>&1
+    if ($LASTEXITCODE -eq 0) { $uvOk = $true }
+} catch {}
+if (-not $uvOk) { Write-Host "Bundled uv.exe is not usable" -ForegroundColor Red; exit 1 }
+
+function Test-VenvPythonSupported {
+    param([string]$PythonExe)
+    if (-not (Test-Path $PythonExe)) { return $false }
+    try {
+        $ver = (@(& $PythonExe --version 2>&1) -join " ").Trim()
+        if ($LASTEXITCODE -ne 0) { return $false }
+        if ($ver -notmatch "Python (\d+)\.(\d+)") { return $false }
+        $major = [int]$Matches[1]
+        $minor = [int]$Matches[2]
+        return ($major -eq 3 -and $minor -ge 10 -and $minor -le 12)
+    } catch {
+        return $false
+    }
+}
+
+$Py = ".venv\Scripts\python.exe"
+if ((Test-Path ".venv") -and -not (Test-VenvPythonSupported $Py)) {
+    Write-Host "Existing .venv is broken or uses an unsupported Python version; recreating..." -ForegroundColor Yellow
+    Remove-Item -Recurse -Force .venv -ErrorAction SilentlyContinue
+}
+
 Write-Host "Creating virtual environment with Python 3.12..." -ForegroundColor Cyan
 & $Uv venv --python 3.12 --managed-python --allow-existing .venv
 if ($LASTEXITCODE -ne 0) { Write-Host "Failed to create venv" -ForegroundColor Red; exit 1 }
-$Py = ".venv\Scripts\python.exe"
 
 # Blackwell (sm_120+) needs cu128; older NVIDIA uses cu126; no GPU falls back to CPU
+$TargetVariant = "cpu"
 $Index = "https://download.pytorch.org/whl/cpu"
 try {
-    $cc = & nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null
-    if ($LASTEXITCODE -eq 0 -and $cc) {
-        $cap = [double]($cc.Trim() -split "`n")[0]
-        if ($cap -ge 12.0) { $Index = "https://download.pytorch.org/whl/cu128" }
-        else { $Index = "https://download.pytorch.org/whl/cu126" }
-        Write-Host "NVIDIA GPU detected (compute $cap), using $Index" -ForegroundColor Green
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $rawCc = @(& nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $rawCc.Count -gt 0) {
+            $ccLines = @(
+                $rawCc |
+                ForEach-Object { ([string]$_) -split '[\r\n]+' } |
+                ForEach-Object { $_.Trim() } |
+                Where-Object { $_ -ne "" }
+            )
+            $maxCap = $null
+            $maxCapStr = ""
+            foreach ($line in $ccLines) {
+                $parsed = 0.0
+                if ([double]::TryParse(
+                        $line,
+                        [System.Globalization.NumberStyles]::Float,
+                        [System.Globalization.CultureInfo]::InvariantCulture,
+                        [ref]$parsed)) {
+                    if ($null -eq $maxCap -or $parsed -gt $maxCap) {
+                        $maxCap = $parsed
+                        $maxCapStr = $line
+                    }
+                }
+            }
+            if ($null -ne $maxCap) {
+                if ($maxCap -ge 12.0) {
+                    $TargetVariant = "cu128"
+                    $Index = "https://download.pytorch.org/whl/cu128"
+                } else {
+                    $TargetVariant = "cu126"
+                    $Index = "https://download.pytorch.org/whl/cu126"
+                }
+                Write-Host "NVIDIA GPU detected (compute $maxCapStr), using $Index" -ForegroundColor Green
+            }
+        }
     }
 } catch {}
-if ($Index -like "*cpu*") { Write-Host "No NVIDIA GPU detected, installing CPU-only PyTorch" -ForegroundColor Yellow }
+if ($TargetVariant -eq "cpu") { Write-Host "No NVIDIA GPU detected, installing CPU-only PyTorch" -ForegroundColor Yellow }
+
+function Test-TorchVariantMatch {
+    param(
+        [string]$InstalledVersion,
+        [string]$ExpectedVariant
+    )
+    if (-not $InstalledVersion) { return $false }
+    if ($ExpectedVariant -eq "cpu") {
+        return ($InstalledVersion -match '\+cpu$') -or ($InstalledVersion -notmatch '\+')
+    }
+    return $InstalledVersion -match ("\+" + [regex]::Escape($ExpectedVariant) + "$")
+}
+
+function Get-InstalledDistVersion {
+    param(
+        [string]$PythonExe,
+        [string]$PackageName
+    )
+    try {
+        $out = @(& $PythonExe -c "import importlib.metadata as m; print(m.version('$PackageName'))" 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) {
+            return ([string]($out | Select-Object -Last 1)).Trim()
+        }
+    } catch {}
+    return $null
+}
+
+$InstalledTorch = Get-InstalledDistVersion $Py "torch"
+$InstalledTorchAudio = Get-InstalledDistVersion $Py "torchaudio"
+
+$ForceTorchReinstall = $false
+if ($InstalledTorch -and -not (Test-TorchVariantMatch $InstalledTorch $TargetVariant)) {
+    Write-Host "Installed PyTorch ($InstalledTorch) does not match target ($TargetVariant); reinstalling..." -ForegroundColor Yellow
+    $ForceTorchReinstall = $true
+} elseif ($InstalledTorchAudio -and ($InstalledTorchAudio -match '\+') -and -not (Test-TorchVariantMatch $InstalledTorchAudio $TargetVariant)) {
+    Write-Host "Installed torchaudio ($InstalledTorchAudio) does not match target ($TargetVariant); reinstalling..." -ForegroundColor Yellow
+    $ForceTorchReinstall = $true
+} elseif ($InstalledTorch) {
+    $torchImportOk = $false
+    try {
+        $null = & $Py -c "import torch" 2>$null
+        if ($LASTEXITCODE -eq 0) { $torchImportOk = $true }
+    } catch {}
+    if (-not $torchImportOk) {
+        Write-Host "Installed PyTorch ($InstalledTorch) failed to import; reinstalling..." -ForegroundColor Yellow
+        $ForceTorchReinstall = $true
+    }
+}
 
 Write-Host "Installing PyTorch (this may take a while)..." -ForegroundColor Cyan
-& $Uv pip install --python $Py torch torchaudio --index-url $Index
+if ($ForceTorchReinstall) {
+    & $Uv pip install --python $Py --reinstall torch torchaudio --index-url $Index
+} else {
+    & $Uv pip install --python $Py torch torchaudio --index-url $Index
+}
 if ($LASTEXITCODE -ne 0) { Write-Host "PyTorch install failed" -ForegroundColor Red; exit 1 }
+
+$VerifiedTorch = $null
+try {
+    $out = @(& $Py -c "import torch; print(torch.__version__)" 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) {
+        $VerifiedTorch = ([string]($out | Select-Object -Last 1)).Trim()
+    }
+} catch {}
+if (-not (Test-TorchVariantMatch $VerifiedTorch $TargetVariant)) {
+    Write-Host "Installed PyTorch ($VerifiedTorch) does not match target ($TargetVariant)" -ForegroundColor Red
+    exit 1
+}
 
 Write-Host "Installing dependencies..." -ForegroundColor Cyan
 & $Uv pip install --python $Py -r requirements.txt

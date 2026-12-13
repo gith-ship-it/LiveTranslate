@@ -3,7 +3,14 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from translator import make_openai_client
+from openai import BadRequestError, UnprocessableEntityError
+
+from translator import (
+    build_chat_request_kwargs,
+    extract_json_translation,
+    make_openai_client,
+    resolve_thinking_style,
+)
 
 BENCH_SENTENCES = {
     "ja": [
@@ -51,9 +58,23 @@ BENCH_SENTENCES = {
 }
 
 
+def _resolve_sentences(source_lang: str) -> list[str]:
+    if source_lang in BENCH_SENTENCES:
+        return BENCH_SENTENCES[source_lang]
+    base = str(source_lang or "").replace("_", "-").split("-")[0].lower()
+    return BENCH_SENTENCES.get(base, BENCH_SENTENCES["en"])
+
+
+def _model_thinking_style(m: dict) -> str:
+    style = m.get("thinking_style")
+    if style is None:
+        style = "auto" if m.get("no_think", True) else "off"
+    return resolve_thinking_style(style, m.get("api_base"), m.get("model"))
+
+
 def run_benchmark(models, source_lang, target_lang, timeout_s, prompt, result_callback):
     """Run benchmark in a background thread. Calls result_callback(str) for each output line."""
-    sentences = BENCH_SENTENCES.get(source_lang, BENCH_SENTENCES["en"])
+    sentences = _resolve_sentences(source_lang)
     rounds = len(sentences)
 
     result_callback(
@@ -65,56 +86,102 @@ def run_benchmark(models, source_lang, target_lang, timeout_s, prompt, result_ca
     def _test_model(m):
         name = m["name"]
         lines = [f"Model: {name}", f"  {'─' * 50}"]
+        thinking_style = _model_thinking_style(m)
+        overrides = m.get("overrides")
+        extra_body = m.get("extra_body")
+        json_response = bool(m.get("json_response", False))
+        use_streaming = bool(m.get("streaming", True))
+        model_prompt = prompt
+        if json_response and "json" not in model_prompt.lower():
+            model_prompt = (
+                f'{model_prompt}\nRespond in JSON format: {{"t": "translated text"}}'
+            )
+
+        client = None
         try:
             client = make_openai_client(
                 m["api_base"],
-                m["api_key"],
+                m.get("api_key", ""),
                 proxy=m.get("proxy", "none"),
                 timeout=timeout_s,
             )
             ttfts = []
             totals = []
 
+            def _call_sync(messages):
+                sync_kwargs = build_chat_request_kwargs(
+                    model=m["model"],
+                    messages=messages,
+                    max_tokens=256,
+                    temperature=0.3,
+                    overrides=overrides,
+                    thinking_style=thinking_style,
+                    extra_body=extra_body,
+                    json_response=json_response,
+                    stream=False,
+                )
+                t0 = time.perf_counter()
+                resp = client.chat.completions.create(**sync_kwargs)
+                total_ms = (time.perf_counter() - t0) * 1000
+                content = None
+                if resp.choices and resp.choices[0].message:
+                    content = resp.choices[0].message.content
+                return total_ms, total_ms, (content or "").strip()
+
+            def _call_streaming(messages):
+                stream_kwargs = build_chat_request_kwargs(
+                    model=m["model"],
+                    messages=messages,
+                    max_tokens=256,
+                    temperature=0.3,
+                    overrides=overrides,
+                    thinking_style=thinking_style,
+                    extra_body=extra_body,
+                    json_response=json_response,
+                    stream=True,
+                )
+                t0 = time.perf_counter()
+                deadline = t0 + timeout_s if timeout_s else None
+                stream = client.chat.completions.create(**stream_kwargs)
+                ttft = None
+                chunks = []
+                with stream:
+                    for chunk in stream:
+                        if deadline is not None and time.perf_counter() > deadline:
+                            raise TimeoutError(
+                                f"Benchmark exceeded {timeout_s}s total timeout"
+                            )
+                        if not chunk.choices:
+                            continue
+                        delta = chunk.choices[0].delta
+                        if delta and delta.content:
+                            if ttft is None:
+                                ttft = (time.perf_counter() - t0) * 1000
+                            chunks.append(delta.content)
+                total_ms = (time.perf_counter() - t0) * 1000
+                if ttft is None:
+                    ttft = total_ms
+                return ttft, total_ms, "".join(chunks).strip()
+
             for i, text in enumerate(sentences):
                 if m.get("no_system_role"):
-                    messages = [{"role": "user", "content": f"{prompt}\n{text}"}]
+                    messages = [{"role": "user", "content": f"{model_prompt}\n{text}"}]
                 else:
                     messages = [
-                        {"role": "system", "content": prompt},
+                        {"role": "system", "content": model_prompt},
                         {"role": "user", "content": text},
                     ]
-                try:
-                    t0 = time.perf_counter()
-                    stream = client.chat.completions.create(
-                        model=m["model"],
-                        messages=messages,
-                        max_tokens=256,
-                        temperature=0.3,
-                        stream=True,
-                    )
-                    ttft = None
-                    chunks = []
-                    for chunk in stream:
-                        if ttft is None:
-                            ttft = (time.perf_counter() - t0) * 1000
-                        delta = chunk.choices[0].delta
-                        if delta.content:
-                            chunks.append(delta.content)
-                    total_ms = (time.perf_counter() - t0) * 1000
-                    result_text = "".join(chunks).strip()
-                    ttft = ttft or total_ms
-                except Exception:
-                    t0 = time.perf_counter()
-                    resp = client.chat.completions.create(
-                        model=m["model"],
-                        messages=messages,
-                        max_tokens=256,
-                        temperature=0.3,
-                        stream=False,
-                    )
-                    total_ms = (time.perf_counter() - t0) * 1000
-                    ttft = total_ms
-                    result_text = resp.choices[0].message.content.strip()
+                if use_streaming:
+                    try:
+                        ttft, total_ms, result_text = _call_streaming(messages)
+                    except (BadRequestError, UnprocessableEntityError):
+                        ttft, total_ms, result_text = _call_sync(messages)
+                        use_streaming = False
+                else:
+                    ttft, total_ms, result_text = _call_sync(messages)
+
+                if json_response:
+                    result_text = extract_json_translation(result_text)
 
                 ttfts.append(ttft)
                 totals.append(total_ms)
@@ -154,10 +221,18 @@ def run_benchmark(models, source_lang, target_lang, timeout_s, prompt, result_ca
                 "std_total": 0,
                 "error": err_msg,
             }
+        finally:
+            if client is not None:
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     def _run_all():
         results = []
-        with ThreadPoolExecutor(max_workers=len(models)) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, len(models))) as pool:
             futures = {pool.submit(_test_model, m): m for m in models}
             for fut in as_completed(futures):
                 results.append(fut.result())

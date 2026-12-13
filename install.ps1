@@ -65,34 +65,42 @@ Write-Step "Detecting Python..."
 
 function Find-Python {
     # 3.13+ rejected: no ctranslate2 cp313 wheels (#15), strict SSL breaks torch.hub (#20)
-    foreach ($v in @("3.12", "3.11", "3.10")) {
-        try {
-            $exe = & py "-$v" -c "import sys; print(sys.executable)" 2>&1
-            if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe.Trim())) {
-                $exe = $exe.Trim()
-                $ver = & $exe --version 2>&1
-                Write-Ok "Found $ver ($exe)"
-                return $exe
-            }
-        } catch {}
-    }
-    # Fall back to plain commands, rejecting unsupported versions.
-    foreach ($cmd in @("python", "python3", "py")) {
-        try {
-            $ver = & $cmd --version 2>&1
-            if ($ver -match "Python (\d+)\.(\d+)") {
-                $major = [int]$Matches[1]
-                $minor = [int]$Matches[2]
-                if ($major -eq 3 -and $minor -ge 10 -and $minor -le 12) {
-                    Write-Ok "Found $ver ($cmd)"
-                    return $cmd
-                } elseif ($major -eq 3 -and $minor -ge 13) {
-                    Write-Warn "$ver is too new (faster-whisper/SSL require 3.10-3.12)"
-                } else {
-                    Write-Warn "$ver is too old (need 3.10-3.12)"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        foreach ($v in @("3.12", "3.11", "3.10")) {
+            try {
+                $exe = (@(& py "-$v" -c "import sys; print(sys.executable)" 2>&1) |
+                    Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } |
+                    Select-Object -Last 1)
+                if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path ([string]$exe).Trim())) {
+                    $exe = ([string]$exe).Trim()
+                    $ver = (@(& $exe --version 2>&1) -join " ").Trim()
+                    Write-Ok "Found $ver ($exe)"
+                    return $exe
                 }
-            }
-        } catch {}
+            } catch {}
+        }
+        # Fall back to plain commands, rejecting unsupported versions.
+        foreach ($cmd in @("python", "python3", "py")) {
+            try {
+                $ver = (@(& $cmd --version 2>&1) -join " ").Trim()
+                if ($ver -match "Python (\d+)\.(\d+)") {
+                    $major = [int]$Matches[1]
+                    $minor = [int]$Matches[2]
+                    if ($major -eq 3 -and $minor -ge 10 -and $minor -le 12) {
+                        Write-Ok "Found $ver ($cmd)"
+                        return $cmd
+                    } elseif ($major -eq 3 -and $minor -ge 13) {
+                        Write-Warn "$ver is too new (faster-whisper/SSL require 3.10-3.12)"
+                    } else {
+                        Write-Warn "$ver is too old (need 3.10-3.12)"
+                    }
+                }
+            } catch {}
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
     return $null
 }
@@ -104,10 +112,14 @@ if (-not $PythonCmd) {
 
     # Try to install via winget
     $hasWinget = $false
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
         $null = & winget --version 2>&1
         if ($LASTEXITCODE -eq 0) { $hasWinget = $true }
-    } catch {}
+    } catch {} finally {
+        $ErrorActionPreference = $prevEap
+    }
 
     if ($hasWinget) {
         Write-Host ""
@@ -158,6 +170,8 @@ function Test-VenvHealthy {
     )
     if (-not (Test-Path $VenvPythonExe)) { return $false }
     if ($VenvPipExe -and -not (Test-Path $VenvPipExe)) { return $false }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
         $ver = (@(& $VenvPythonExe --version 2>&1) -join " ").Trim()
         if ($LASTEXITCODE -ne 0) { return $false }
@@ -173,6 +187,8 @@ function Test-VenvHealthy {
         return $true
     } catch {
         return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
 }
 
@@ -219,6 +235,8 @@ Write-Step "Detecting GPU..."
 
 $HasNvidia = $false
 $CudaVer = "cu126"
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 try {
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
         $rawGpu = @(& nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>$null)
@@ -271,7 +289,9 @@ try {
             }
         }
     }
-} catch {}
+} catch {} finally {
+    $ErrorActionPreference = $prevEap
+}
 
 if (-not $HasNvidia) {
     Write-Warn "No NVIDIA GPU detected, will install CPU-only PyTorch"
@@ -333,13 +353,60 @@ function Get-InstalledDistVersion {
         [string]$PythonExe,
         [string]$PackageName
     )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
-        $out = @(& $PythonExe -c "import importlib.metadata as m; print(m.version('$PackageName'))" 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) {
-            return ([string]($out | Select-Object -Last 1)).Trim()
+        $lines = @(& $PythonExe -c "import importlib.metadata as m; print(m.version('$PackageName'))" 2>&1)
+        if ($LASTEXITCODE -eq 0) {
+            $stdout = @(
+                $lines |
+                Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } |
+                ForEach-Object { ([string]$_).Trim() } |
+                Where-Object { $_ -ne "" }
+            )
+            if ($stdout.Count -gt 0) {
+                return $stdout[-1]
+            }
         }
-    } catch {}
+    } catch {} finally {
+        $ErrorActionPreference = $prevEap
+    }
     return $null
+}
+
+function Invoke-TorchVerify {
+    param([string]$PythonExe)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $lines = @(& $PythonExe -c "import torch; print(torch.__version__)" 2>&1)
+        $code = $LASTEXITCODE
+        $stdout = @(
+            $lines |
+            Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } |
+            ForEach-Object { ([string]$_).Trim() } |
+            Where-Object { $_ -ne "" }
+        )
+        $stderr = @(
+            $lines |
+            Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
+            ForEach-Object { $_.ToString().Trim() } |
+            Where-Object { $_ -ne "" }
+        )
+        return @{
+            ExitCode = $code
+            Version  = if ($stdout.Count -gt 0) { $stdout[-1] } else { $null }
+            Stderr   = ($stderr -join "`n")
+        }
+    } catch {
+        return @{
+            ExitCode = 1
+            Version  = $null
+            Stderr   = $_.Exception.Message
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
 }
 
 $TargetTorchVariant = if ($HasNvidia) { $CudaVer } else { "cpu" }
@@ -356,12 +423,8 @@ if ($InstalledTorch -and -not (Test-TorchVariantMatch $InstalledTorch $TargetTor
     Write-Warn "Installed torchaudio ($InstalledTorchAudio) does not match target ($TargetTorchVariant); force-reinstalling..."
     $ForceTorchReinstall = $true
 } elseif ($InstalledTorch) {
-    $torchImportOk = $false
-    try {
-        $null = & $Python -c "import torch" 2>$null
-        if ($LASTEXITCODE -eq 0) { $torchImportOk = $true }
-    } catch {}
-    if (-not $torchImportOk) {
+    $preCheck = Invoke-TorchVerify $Python
+    if ($preCheck.ExitCode -ne 0) {
         Write-Warn "Installed PyTorch ($InstalledTorch) failed to import; force-reinstalling..."
         $ForceTorchReinstall = $true
     }
@@ -380,19 +443,13 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-$VerifiedTorch = $null
-try {
-    $out = @(& $Python -c "import torch; print(torch.__version__)" 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) {
-        $VerifiedTorch = ([string]($out | Select-Object -Last 1)).Trim()
-    }
-} catch {}
-if (-not (Test-TorchVariantMatch $VerifiedTorch $TargetTorchVariant)) {
-    Write-Err "Installed PyTorch ($VerifiedTorch) still does not match target ($TargetTorchVariant)"
+$DistTorch = Get-InstalledDistVersion $Python "torch"
+if (-not (Test-TorchVariantMatch $DistTorch $TargetTorchVariant)) {
+    Write-Err "Installed PyTorch ($DistTorch) still does not match target ($TargetTorchVariant)"
     Read-Host "Press Enter to exit"
     exit 1
 }
-Write-Ok "PyTorch installed ($VerifiedTorch)"
+Write-Ok "PyTorch installed ($DistTorch)"
 
 # ── Step 5: Install dependencies ──
 Write-Step "Installing dependencies from requirements.txt..."
@@ -418,6 +475,23 @@ Write-Ok "yasbd-lib installed"
 
 # ── Step 7: Verify environment ──
 Write-Step "Verifying installed dependencies..."
+
+$torchCheck = Invoke-TorchVerify $Python
+if ($torchCheck.ExitCode -ne 0) {
+    Write-Err "PyTorch ($DistTorch) was installed, but 'import torch' failed:"
+    if ($torchCheck.Stderr) { Write-Host $torchCheck.Stderr -ForegroundColor Yellow }
+    if ($torchCheck.Stderr -match 'WinError 126|WinError 1114|vcruntime|msvcp|Visual C\+\+|c10\.dll|shm\.dll') {
+        Write-Warn "Install Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe"
+    }
+    Read-Host "Press Enter to exit"
+    exit 1
+}
+$VerifiedTorch = $torchCheck.Version
+if (-not (Test-TorchVariantMatch $VerifiedTorch $TargetTorchVariant)) {
+    Write-Err "Installed PyTorch ($VerifiedTorch) still does not match target ($TargetTorchVariant)"
+    Read-Host "Press Enter to exit"
+    exit 1
+}
 
 & $Python -m pip check
 if ($LASTEXITCODE -ne 0) {

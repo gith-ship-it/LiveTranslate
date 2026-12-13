@@ -141,15 +141,21 @@ function Enable-SystemProxy {
 Enable-SystemProxy
 
 $uvOk = $false
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 try {
     $null = & $Uv --version 2>&1
     if ($LASTEXITCODE -eq 0) { $uvOk = $true }
-} catch {}
+} catch {} finally {
+    $ErrorActionPreference = $prevEap
+}
 if (-not $uvOk) { Write-Host "Bundled uv.exe is not usable" -ForegroundColor Red; exit 1 }
 
 function Test-VenvPythonSupported {
     param([string]$PythonExe)
     if (-not (Test-Path $PythonExe)) { return $false }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
         $ver = (@(& $PythonExe --version 2>&1) -join " ").Trim()
         if ($LASTEXITCODE -ne 0) { return $false }
@@ -159,6 +165,8 @@ function Test-VenvPythonSupported {
         return ($major -eq 3 -and $minor -ge 10 -and $minor -le 12)
     } catch {
         return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
 }
 
@@ -175,6 +183,8 @@ if ($LASTEXITCODE -ne 0) { Write-Host "Failed to create venv" -ForegroundColor R
 # Blackwell (sm_120+) needs cu128; older NVIDIA uses cu126; no GPU falls back to CPU
 $TargetVariant = "cpu"
 $Index = "https://download.pytorch.org/whl/cpu"
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 try {
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
         $rawCc = @(& nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null)
@@ -212,7 +222,9 @@ try {
             }
         }
     }
-} catch {}
+} catch {} finally {
+    $ErrorActionPreference = $prevEap
+}
 if ($TargetVariant -eq "cpu") { Write-Host "No NVIDIA GPU detected, installing CPU-only PyTorch" -ForegroundColor Yellow }
 
 function Test-TorchVariantMatch {
@@ -232,13 +244,60 @@ function Get-InstalledDistVersion {
         [string]$PythonExe,
         [string]$PackageName
     )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
-        $out = @(& $PythonExe -c "import importlib.metadata as m; print(m.version('$PackageName'))" 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) {
-            return ([string]($out | Select-Object -Last 1)).Trim()
+        $lines = @(& $PythonExe -c "import importlib.metadata as m; print(m.version('$PackageName'))" 2>&1)
+        if ($LASTEXITCODE -eq 0) {
+            $stdout = @(
+                $lines |
+                Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } |
+                ForEach-Object { ([string]$_).Trim() } |
+                Where-Object { $_ -ne "" }
+            )
+            if ($stdout.Count -gt 0) {
+                return $stdout[-1]
+            }
         }
-    } catch {}
+    } catch {} finally {
+        $ErrorActionPreference = $prevEap
+    }
     return $null
+}
+
+function Invoke-TorchVerify {
+    param([string]$PythonExe)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $lines = @(& $PythonExe -c "import torch; print(torch.__version__)" 2>&1)
+        $code = $LASTEXITCODE
+        $stdout = @(
+            $lines |
+            Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } |
+            ForEach-Object { ([string]$_).Trim() } |
+            Where-Object { $_ -ne "" }
+        )
+        $stderr = @(
+            $lines |
+            Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } |
+            ForEach-Object { $_.ToString().Trim() } |
+            Where-Object { $_ -ne "" }
+        )
+        return @{
+            ExitCode = $code
+            Version  = if ($stdout.Count -gt 0) { $stdout[-1] } else { $null }
+            Stderr   = ($stderr -join "`n")
+        }
+    } catch {
+        return @{
+            ExitCode = 1
+            Version  = $null
+            Stderr   = $_.Exception.Message
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
 }
 
 $InstalledTorch = Get-InstalledDistVersion $Py "torch"
@@ -252,12 +311,8 @@ if ($InstalledTorch -and -not (Test-TorchVariantMatch $InstalledTorch $TargetVar
     Write-Host "Installed torchaudio ($InstalledTorchAudio) does not match target ($TargetVariant); reinstalling..." -ForegroundColor Yellow
     $ForceTorchReinstall = $true
 } elseif ($InstalledTorch) {
-    $torchImportOk = $false
-    try {
-        $null = & $Py -c "import torch" 2>$null
-        if ($LASTEXITCODE -eq 0) { $torchImportOk = $true }
-    } catch {}
-    if (-not $torchImportOk) {
+    $preCheck = Invoke-TorchVerify $Py
+    if ($preCheck.ExitCode -ne 0) {
         Write-Host "Installed PyTorch ($InstalledTorch) failed to import; reinstalling..." -ForegroundColor Yellow
         $ForceTorchReinstall = $true
     }
@@ -271,15 +326,9 @@ if ($ForceTorchReinstall) {
 }
 if ($LASTEXITCODE -ne 0) { Write-Host "PyTorch install failed" -ForegroundColor Red; exit 1 }
 
-$VerifiedTorch = $null
-try {
-    $out = @(& $Py -c "import torch; print(torch.__version__)" 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $out.Count -gt 0) {
-        $VerifiedTorch = ([string]($out | Select-Object -Last 1)).Trim()
-    }
-} catch {}
-if (-not (Test-TorchVariantMatch $VerifiedTorch $TargetVariant)) {
-    Write-Host "Installed PyTorch ($VerifiedTorch) does not match target ($TargetVariant)" -ForegroundColor Red
+$DistTorch = Get-InstalledDistVersion $Py "torch"
+if (-not (Test-TorchVariantMatch $DistTorch $TargetVariant)) {
+    Write-Host "Installed PyTorch ($DistTorch) does not match target ($TargetVariant)" -ForegroundColor Red
     exit 1
 }
 
@@ -289,6 +338,21 @@ if ($LASTEXITCODE -ne 0) { Write-Host "Dependency install failed" -ForegroundCol
 
 & $Uv pip install --python $Py "yasbd-lib>=0.15,<1.0"
 if ($LASTEXITCODE -ne 0) { Write-Host "yasbd-lib install failed" -ForegroundColor Red; exit 1 }
+
+$torchCheck = Invoke-TorchVerify $Py
+if ($torchCheck.ExitCode -ne 0) {
+    Write-Host "PyTorch ($DistTorch) was installed, but 'import torch' failed:" -ForegroundColor Red
+    if ($torchCheck.Stderr) { Write-Host $torchCheck.Stderr -ForegroundColor Yellow }
+    if ($torchCheck.Stderr -match 'WinError 126|WinError 1114|vcruntime|msvcp|Visual C\+\+|c10\.dll|shm\.dll') {
+        Write-Host "Hint: Install Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe" -ForegroundColor Yellow
+    }
+    exit 1
+}
+$VerifiedTorch = $torchCheck.Version
+if (-not (Test-TorchVariantMatch $VerifiedTorch $TargetVariant)) {
+    Write-Host "Installed PyTorch ($VerifiedTorch) does not match target ($TargetVariant)" -ForegroundColor Red
+    exit 1
+}
 
 & $Uv pip check --python $Py
 if ($LASTEXITCODE -ne 0) { Write-Host "Installed dependencies are inconsistent" -ForegroundColor Red; exit 1 }
@@ -301,8 +365,14 @@ Remove-Item -Recurse -Force $env:UV_CACHE_DIR, $env:TMP -ErrorAction SilentlyCon
 
 Write-Host "Setup complete." -ForegroundColor Green
 '@
-Set-Content -Path (Join-Path $Stage "bootstrap.ps1") -Value $Bootstrap -Encoding ASCII
-Write-Ok "Launcher written"
+$BootstrapPath = Join-Path $Stage "bootstrap.ps1"
+Set-Content -Path $BootstrapPath -Value $Bootstrap -Encoding ASCII
+$parseErrors = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile($BootstrapPath, [ref]$null, [ref]$parseErrors)
+if ($parseErrors -and $parseErrors.Count -gt 0) {
+    throw "Generated bootstrap.ps1 has PowerShell syntax errors: $($parseErrors | ForEach-Object { $_.Message } | Out-String)"
+}
+Write-Ok "Launcher written and syntax-checked"
 
 # ── 5. Zip ──
 Write-Step "Creating archive..."

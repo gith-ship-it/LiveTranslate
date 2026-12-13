@@ -84,3 +84,18 @@ def test_update_bat_ready_marker_guard_and_ascii_safety():
     check_pos = bat_lower.index("-m pip check")
     write_pos = bat_lower.rindex('> ".venv\\.livetranslate-ready" echo')
     assert guard_pos < del_pos < req_pos < check_pos < write_pos
+
+
+def test_installers_handle_powershell_51_stderr_warnings_and_surface_torch_errors():
+    """Windows PowerShell 5.1 treats redirected native stderr as terminating errors under Stop."""
+    install_ps1 = _read("install.ps1")
+    bootstrap = _extract_here_string(_read("build_release.ps1"), "Bootstrap")
+
+    for script in (install_ps1, bootstrap):
+        assert "function Invoke-TorchVerify" in script
+        assert '$ErrorActionPreference = "Continue"' in script
+        assert "System.Management.Automation.ErrorRecord" in script
+        assert "vc_redist.x64.exe" in script
+        # Must check dist metadata right after torch install and run import torch AFTER requirements.txt
+        assert script.index("Get-InstalledDistVersion") < script.index("-r requirements.txt")
+        assert script.rindex("Invoke-TorchVerify") > script.index("-r requirements.txt")

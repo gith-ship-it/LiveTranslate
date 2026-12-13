@@ -3,6 +3,7 @@ import importlib.util
 import inspect
 import logging
 import os
+import signal
 import site
 import sys
 import traceback
@@ -184,6 +185,20 @@ def _load_engine(config: dict):
         from asr_anime_whisper import AnimeWhisperEngine
 
         engine = AnimeWhisperEngine(device=worker_device, hub=hub)
+    elif engine_type == "nemotron":
+        _register_windows_cuda_dll_dirs()
+        from asr_nemotron import NemotronASREngine
+
+        engine = NemotronASREngine(
+            model_path=config.get("model_path"),
+            device=worker_device,
+            language=language,
+            runtime=config.get("nemotron_runtime", "auto"),
+            chunk_ms=int(config.get("nemotron_chunk_ms") or 560),
+            server_url=config.get("nemotron_server_url", "http://127.0.0.1:8080/v1"),
+            api_key=config.get("nemotron_api_key", ""),
+            proxy=config.get("proxy", "none"),
+        )
     else:
         _register_windows_cuda_dll_dirs()
         from asr_engine import ASREngine
@@ -225,31 +240,48 @@ def _transcribe(engine, payload: dict):
 
 
 def _cleanup_engine(engine):
-    if engine is not None and hasattr(engine, "unload"):
-        try:
-            engine.unload()
-        except Exception:
-            log.warning("ASR engine unload failed", exc_info=True)
+    if engine is not None:
+        if hasattr(engine, "close"):
+            try:
+                engine.close()
+            except Exception:
+                log.warning("ASR engine close failed", exc_info=True)
+        if hasattr(engine, "unload"):
+            try:
+                engine.unload()
+            except Exception:
+                log.warning("ASR engine unload failed", exc_info=True)
+    del engine
     gc.collect()
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:
-        pass
+    if "torch" in sys.modules:
+        try:
+            torch = sys.modules["torch"]
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 def worker_main(conn, config: dict):
     _setup_logging()
-    engine = None
+    engine_holder: list[Any] = [None]
+
+    def _on_sigterm(_signum, _frame):
+        raise SystemExit(0)
+
+    if hasattr(signal, "SIGTERM"):
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except (ValueError, OSError):
+            pass
+
     try:
         log.info(
             "ASR worker loading: "
             f"{config.get('engine_type')} on {config.get('device')} "
             f"(pid config={config.get('display_name', '')})"
         )
-        engine = _load_engine(config)
+        engine_holder[0] = _load_engine(config)
         conn.send(
             _ok_response(
                 None,
@@ -268,12 +300,15 @@ def worker_main(conn, config: dict):
         except (BrokenPipeError, EOFError, OSError):
             pass
         finally:
-            _cleanup_engine(engine)
+            _cleanup_engine(engine_holder[0])
+            engine_holder[0] = None
             try:
                 conn.close()
             except Exception:
                 pass
         return
+
+    engine = engine_holder[0]
 
     try:
         while True:
@@ -315,6 +350,7 @@ def worker_main(conn, config: dict):
                     break
     finally:
         _cleanup_engine(engine)
+        engine = None
         try:
             conn.close()
         except Exception:

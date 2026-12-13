@@ -130,14 +130,14 @@ def _make_timeout(timeout):
 
 def make_openai_client(
     api_base: str,
-    api_key: str,
+    api_key: str = "",
     proxy: str = "none",
     timeout=None,
     max_retries: int = 0,
 ) -> OpenAI:
     kwargs = {
         "base_url": api_base,
-        "api_key": api_key or "not-needed",
+        "api_key": (api_key or "").strip() or "not-needed",
         "max_retries": max_retries,
     }
     if timeout is not None:
@@ -149,6 +149,196 @@ def make_openai_client(
     else:
         kwargs["http_client"] = DefaultHttpxClient(proxy=proxy)
     return OpenAI(**kwargs)
+
+
+OPENAI_LLM_PRESETS = [
+    {
+        "id": "openai",
+        "label": "OpenAI",
+        "api_base": "https://api.openai.com/v1",
+        "model": "gpt-4.1-mini",
+        "thinking_style": "off",
+        "requires_key": True,
+    },
+    {
+        "id": "gemini",
+        "label": "Google Gemini (OpenAI-compatible)",
+        "api_base": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "model": "gemini-2.5-flash",
+        "thinking_style": "openai",
+        "requires_key": True,
+    },
+    {
+        "id": "deepseek",
+        "label": "DeepSeek",
+        "api_base": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "thinking_style": "deepseek",
+        "requires_key": True,
+    },
+    {
+        "id": "groq",
+        "label": "Groq",
+        "api_base": "https://api.groq.com/openai/v1",
+        "model": "llama-3.3-70b-versatile",
+        "thinking_style": "off",
+        "requires_key": True,
+    },
+    {
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "api_base": "https://openrouter.ai/api/v1",
+        "model": "google/gemini-2.5-flash",
+        "thinking_style": "off",
+        "requires_key": True,
+    },
+    {
+        "id": "xai",
+        "label": "xAI (Grok)",
+        "api_base": "https://api.x.ai/v1",
+        "model": "grok-3-mini",
+        "thinking_style": "off",
+        "requires_key": True,
+    },
+    {
+        "id": "dashscope",
+        "label": "DashScope / Qwen",
+        "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "qwen-plus",
+        "thinking_style": "qwen",
+        "requires_key": True,
+    },
+    {
+        "id": "siliconflow",
+        "label": "SiliconFlow",
+        "api_base": "https://api.siliconflow.cn/v1",
+        "model": "Qwen/Qwen2.5-7B-Instruct",
+        "thinking_style": "qwen",
+        "requires_key": True,
+    },
+    {
+        "id": "volcano",
+        "label": "Volcano Ark",
+        "api_base": "https://ark.cn-beijing.volces.com/api/v3",
+        "model": "",
+        "thinking_style": "deepseek",
+        "requires_key": True,
+    },
+    {
+        "id": "zhipu",
+        "label": "Zhipu GLM",
+        "api_base": "https://open.bigmodel.cn/api/paas/v4",
+        "model": "glm-4-flash",
+        "thinking_style": "deepseek",
+        "requires_key": True,
+    },
+    {
+        "id": "lmstudio",
+        "label": "LM Studio (Local)",
+        "api_base": "http://127.0.0.1:1234/v1",
+        "model": "qwen3-4b",
+        "thinking_style": "off",
+        "requires_key": False,
+    },
+    {
+        "id": "ollama",
+        "label": "Ollama (Local)",
+        "api_base": "http://127.0.0.1:11434/v1",
+        "model": "qwen3:4b",
+        "thinking_style": "off",
+        "requires_key": False,
+    },
+    {
+        "id": "custom",
+        "label": "Custom",
+        "api_base": "",
+        "model": "",
+        "thinking_style": "auto",
+        "requires_key": False,
+    },
+]
+
+
+def _extract_model_ids(models_resp) -> list[str]:
+    items = getattr(models_resp, "data", None)
+    if items is None:
+        try:
+            items = list(models_resp)
+        except TypeError:
+            items = []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, str):
+            mid = item.strip()
+        elif isinstance(item, dict):
+            mid = str(item.get("id") or "").strip()
+        else:
+            mid = str(getattr(item, "id", "") or "").strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            ids.append(mid)
+    return ids
+
+
+def test_openai_chat_connection(
+    api_base: str,
+    api_key: str = "",
+    model: str = "",
+    proxy: str = "none",
+    timeout: float = 8.0,
+) -> tuple[bool, str, list[str]]:
+    """Test an OpenAI-compatible chat endpoint and return (ok, message, model_ids)."""
+    base = (api_base or "").strip()
+    if not base:
+        return False, "API base URL is required", []
+    if not base.lower().startswith(("http://", "https://")):
+        return False, f"Invalid API base URL: {base}", []
+
+    model_name = (model or "").strip()
+    client = None
+    try:
+        client = make_openai_client(
+            base,
+            api_key,
+            proxy=proxy,
+            timeout=timeout,
+            max_retries=0,
+        )
+        try:
+            models_resp = client.models.list()
+            model_ids = _extract_model_ids(models_resp)
+            if model_ids:
+                msg = f"Connected ({len(model_ids)} models available)"
+            else:
+                msg = "Connected"
+            return True, msg, model_ids
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            if status_code is None:
+                resp = getattr(exc, "response", None)
+                status_code = getattr(resp, "status_code", None)
+            if model_name and status_code in (404, 405, 501):
+                client.chat.completions.create(
+                    model=model_name,
+                    messages=[{"role": "user", "content": "hi"}],
+                    max_tokens=1,
+                )
+                return True, f"Connected ({model_name})", []
+            raise
+    except Exception as exc:
+        msg = str(exc).strip() or exc.__class__.__name__
+        if len(msg) > 300:
+            msg = msg[:297] + "..."
+        return False, msg, []
+    finally:
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
 
 class RepetitionError(Exception):

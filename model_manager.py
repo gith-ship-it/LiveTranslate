@@ -1,6 +1,9 @@
-import os
 import contextlib
+import inspect
 import logging
+import os
+import re
+import shutil
 from pathlib import Path
 
 log = logging.getLogger("LiveTranslate.ModelManager")
@@ -65,11 +68,28 @@ def _proxy_env(proxy: str):
 APP_DIR = Path(__file__).parent
 MODELS_DIR = APP_DIR / "models"
 
+NEMOTRON_MODEL_ID = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+NEMOTRON_GGUF_FILENAME = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+_NEMOTRON_SHERPA_PREFIX = "sherpa-onnx-nemotron-3.5-asr-streaming-0.6b"
+_NEMOTRON_SHERPA_REQUIRED_FILES = (
+    "encoder.int8.onnx",
+    "decoder.int8.onnx",
+    "joiner.int8.onnx",
+    "tokens.txt",
+)
+
+
+def get_cache_dir() -> Path:
+    """Return the active model cache root directory (./models by default)."""
+    return Path(MODELS_DIR)
+
+
 ASR_MODEL_IDS = {
     "sensevoice": "iic/SenseVoiceSmall",
     "funasr-nano": "FunAudioLLM/Fun-ASR-Nano-2512",
     "funasr-mlt-nano": "FunAudioLLM/Fun-ASR-MLT-Nano-2512",
     "anime-whisper": "litagin/anime-whisper",
+    "nemotron": NEMOTRON_MODEL_ID,
 }
 
 FUNASR_MODEL_PROFILES = {
@@ -119,6 +139,7 @@ FUNASR_LEGACY_ENGINE_ALIASES = {
 # SenseVoice lives under `iic/` on ModelScope but `FunAudioLLM/` on HuggingFace.
 ASR_MODEL_IDS_HF = {
     "sensevoice": "FunAudioLLM/SenseVoiceSmall",
+    "nemotron": NEMOTRON_MODEL_ID,
 }
 
 
@@ -141,7 +162,10 @@ ASR_DISPLAY_NAMES = {
     "funasr-mlt-nano": "Fun-ASR-MLT-Nano",
     "whisper": "Whisper",
     "anime-whisper": "Anime-Whisper",
+    "nemotron": "Nemotron 3.5 ASR",
+    "openai-asr": "OpenAI API ASR",
     "remote-whisper": "Remote-Whisper",
+    "remote": "Remote-Whisper",
 }
 
 _MODEL_SIZE_BYTES = {
@@ -154,16 +178,43 @@ _MODEL_SIZE_BYTES = {
     "whisper-small": 488_000_000,
     "whisper-medium": 1_530_000_000,
     "whisper-large-v3": 3_100_000_000,
+    "whisper-large-v3-turbo": 1_620_000_000,
     "anime-whisper": 3_100_000_000,
+    "nemotron": 742_000_000,
+    "nemotron-hf": 2_500_000_000,
 }
 
-_WHISPER_SIZES = ["tiny", "base", "small", "medium", "large-v3"]
+_WHISPER_SIZES = ["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"]
+WHISPER_SIZES = _WHISPER_SIZES
+WHISPER_MODEL_SIZES = _WHISPER_SIZES
+
+_WHISPER_REPOS = {
+    "tiny": "Systran/faster-whisper-tiny",
+    "base": "Systran/faster-whisper-base",
+    "small": "Systran/faster-whisper-small",
+    "medium": "Systran/faster-whisper-medium",
+    "large-v3": "Systran/faster-whisper-large-v3",
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+}
+WHISPER_REPOS = _WHISPER_REPOS
+
+
+def whisper_repo_id(model_size: str) -> str:
+    """Return the HuggingFace repo id for a built-in faster-whisper size."""
+    return _WHISPER_REPOS.get(model_size, f"Systran/faster-whisper-{model_size}")
+
+
+def _whisper_hf_dir_name(model_size: str) -> str:
+    org, name = whisper_repo_id(model_size).split("/", 1)
+    return f"models--{org}--{name}"
+
 
 _CACHE_MODELS = [
     ("SenseVoice Small", "funasr", "sensevoice-small"),
     ("Fun-ASR-Nano", "funasr", "funasr-nano-2512"),
     ("Fun-ASR-MLT-Nano", "funasr", "funasr-mlt-nano-2512"),
     ("Anime-Whisper", "anime-whisper"),
+    ("Nemotron 3.5 ASR", "nemotron"),
 ]
 
 
@@ -253,7 +304,7 @@ def resolve_custom_whisper_model(value) -> str | None:
 
 def _is_builtin_whisper_cache(path: Path) -> bool:
     parts = set(path.parts)
-    return any(f"models--Systran--faster-whisper-{s}" in parts for s in _WHISPER_SIZES)
+    return any(_whisper_hf_dir_name(s) in parts for s in _WHISPER_SIZES)
 
 
 def _hf_snapshot_name(path: Path) -> str | None:
@@ -647,6 +698,150 @@ def _hf_repo_complete(
     )
 
 
+def _is_valid_file(path: Path, min_bytes: int = 1) -> bool:
+    """True when path resolves to a complete non-empty file (no broken/incomplete symlinks)."""
+    if path.suffix in _INCOMPLETE_SUFFIXES or path.name.endswith(".lock"):
+        return False
+    try:
+        if path.is_symlink():
+            resolved = path.resolve()
+            if resolved.suffix in _INCOMPLETE_SUFFIXES or not resolved.is_file():
+                return False
+            size = resolved.stat().st_size
+        else:
+            if not path.is_file():
+                return False
+            size = path.stat().st_size
+    except OSError:
+        return False
+    return size >= min_bytes
+
+
+def _is_valid_nemotron_hf_dir(model_dir: Path, min_bytes: int = 1) -> bool:
+    if not model_dir.is_dir():
+        return False
+    if not _is_valid_file(model_dir / "config.json", min_bytes=1):
+        return False
+    has_weights = _is_valid_file(model_dir / "model.safetensors", min_bytes=min_bytes)
+    if not has_weights and _is_valid_file(
+        model_dir / "model.safetensors.index.json", min_bytes=1
+    ):
+        shards = list(model_dir.glob("model-*.safetensors"))
+        has_weights = bool(shards) and all(
+            _is_valid_file(shard, min_bytes=1) for shard in shards
+        )
+    if not has_weights:
+        return False
+    return _dir_complete(
+        model_dir,
+        min_bytes=min_bytes,
+        config_files=("config.json",),
+        require_weights=True,
+    )
+
+
+def _is_valid_nemotron_sherpa_dir(model_dir: Path) -> bool:
+    if not model_dir.is_dir():
+        return False
+    return all(
+        _is_valid_file(model_dir / fname, min_bytes=1)
+        for fname in _NEMOTRON_SHERPA_REQUIRED_FILES
+    )
+
+
+def get_nemotron_gguf_path(min_bytes: int = 1) -> str | None:
+    """Return cached path to nemotron-3.5-asr-streaming-0.6b.q8_0.gguf, or None."""
+    direct = Path(MODELS_DIR) / "nemotron" / NEMOTRON_GGUF_FILENAME
+    if _is_valid_file(direct, min_bytes=min_bytes):
+        return str(direct)
+
+    org, name = NEMOTRON_MODEL_ID.split("/", 1)
+    snap_root = (
+        Path(MODELS_DIR)
+        / "huggingface"
+        / "hub"
+        / f"models--{org}--{name}"
+        / "snapshots"
+    )
+    if not snap_root.is_dir():
+        return None
+    try:
+        snaps = sorted(
+            (d for d in snap_root.iterdir() if d.is_dir()),
+            key=_mtime_sort_key,
+            reverse=True,
+        )
+    except OSError:
+        return None
+
+    for snap in snaps:
+        candidate = snap / NEMOTRON_GGUF_FILENAME
+        if _is_valid_file(candidate, min_bytes=min_bytes):
+            return str(candidate)
+    return None
+
+
+def get_nemotron_hf_dir(min_bytes: int = 1) -> str | None:
+    """Return validated HuggingFace snapshot dir for Nemotron 3.5 ASR, or None."""
+    org, name = NEMOTRON_MODEL_ID.split("/", 1)
+    snap_root = (
+        Path(MODELS_DIR)
+        / "huggingface"
+        / "hub"
+        / f"models--{org}--{name}"
+        / "snapshots"
+    )
+    if not snap_root.is_dir():
+        return None
+    try:
+        snaps = sorted(
+            (d for d in snap_root.iterdir() if d.is_dir()),
+            key=_mtime_sort_key,
+            reverse=True,
+        )
+    except OSError:
+        return None
+
+    for snap in snaps:
+        if _is_valid_nemotron_hf_dir(snap, min_bytes=min_bytes):
+            return str(snap)
+    return None
+
+
+def get_nemotron_sherpa_dir(chunk_ms: int = 560) -> str | None:
+    """Return cached sherpa-onnx Nemotron 3.5 model dir, preferring matching chunk_ms."""
+    nemotron_root = Path(MODELS_DIR) / "nemotron"
+    if not nemotron_root.is_dir():
+        return None
+    try:
+        candidates = sorted(
+            (
+                d
+                for d in nemotron_root.iterdir()
+                if d.is_dir()
+                and (
+                    d.name == _NEMOTRON_SHERPA_PREFIX
+                    or d.name.startswith(f"{_NEMOTRON_SHERPA_PREFIX}-")
+                )
+            ),
+            key=_mtime_sort_key,
+            reverse=True,
+        )
+    except OSError:
+        return None
+
+    valid = [d for d in candidates if _is_valid_nemotron_sherpa_dir(d)]
+    if not valid:
+        return None
+
+    if chunk_ms:
+        pattern = re.compile(rf"(?:^|[^0-9]){int(chunk_ms)}(?:ms)?(?:$|[^0-9])")
+        for d in valid:
+            if pattern.search(d.name.lower()):
+                return str(d)
+    return str(valid[0])
+
+
 def is_asr_cached(engine_type, model_size="medium", hub="ms") -> bool:
     if engine_type == "funasr" or engine_type in FUNASR_LEGACY_ENGINE_ALIASES:
         model_key = (
@@ -677,15 +872,31 @@ def is_asr_cached(engine_type, model_size="medium", hub="ms") -> bool:
             )
             is not None
         )
+    if engine_type == "nemotron":
+        norm_variant = (
+            str(model_size).strip().lower() if model_size is not None else ""
+        )
+        if norm_variant in ("transformers", "hf"):
+            return bool(get_nemotron_hf_dir())
+        if norm_variant in ("gguf", "nemo-speech"):
+            return bool(get_nemotron_gguf_path())
+        if norm_variant == "sherpa-onnx":
+            return bool(get_nemotron_sherpa_dir())
+        return bool(
+            get_nemotron_gguf_path()
+            or get_nemotron_hf_dir()
+            or get_nemotron_sherpa_dir()
+        )
     elif engine_type == "whisper":
         if model_size not in _WHISPER_SIZES:
             return resolve_custom_whisper_model(model_size) is not None
         min_bytes = int(
             _MODEL_SIZE_BYTES.get(f"whisper-{model_size}", 50_000_000) * 0.5
         )
+        org, name = whisper_repo_id(model_size).split("/", 1)
         return _hf_repo_complete(
-            "Systran",
-            f"faster-whisper-{model_size}",
+            org,
+            name,
             min_bytes=min_bytes,
             require_qwen=False,
         )
@@ -719,6 +930,13 @@ def get_missing_models(engine, model_size, hub) -> list:
             key = engine if engine != "whisper" else f"whisper-{model_size}"
             display = f"Whisper {model_size}"
             estimated_bytes = _MODEL_SIZE_BYTES.get(key, 0)
+        elif engine == "nemotron" and str(model_size or "").strip().lower() in (
+            "transformers",
+            "hf",
+        ):
+            key = "nemotron-hf"
+            display = "Nemotron 3.5 ASR (HF)"
+            estimated_bytes = _MODEL_SIZE_BYTES.get("nemotron-hf", 2_500_000_000)
         else:
             key = engine
             display = ASR_DISPLAY_NAMES.get(engine, engine)
@@ -739,6 +957,12 @@ def get_local_model_path(engine_type, hub="ms", funasr_model: str | None = None)
     Checks the preferred hub first, then falls back to the other hub.
     Incomplete or broken caches are skipped so callers fall back cleanly.
     """
+    if engine_type == "nemotron":
+        return (
+            get_nemotron_gguf_path()
+            or get_nemotron_hf_dir()
+            or get_nemotron_sherpa_dir()
+        )
     is_nano = False
     config_files: tuple[str, ...] = ("config.yaml", "config.json")
     if engine_type == "funasr" or engine_type in FUNASR_LEGACY_ENGINE_ALIASES:
@@ -920,8 +1144,115 @@ def ensure_qwen_weights(model_dir, hub: str = "ms") -> None:
     log.info("Qwen3-0.6B weights downloaded")
 
 
+def _notify_progress(progress_cb, message: str, fraction: float | None = None) -> None:
+    if not callable(progress_cb):
+        return
+    try:
+        sig = inspect.signature(progress_cb)
+        positional = [
+            p
+            for p in sig.parameters.values()
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        has_varargs = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL
+            for p in sig.parameters.values()
+        )
+        if has_varargs or len(positional) >= 2:
+            progress_cb(message, fraction)
+        elif len(positional) == 1:
+            progress_cb(message)
+        else:
+            progress_cb()
+    except Exception:
+        log.debug("progress_cb invocation failed", exc_info=True)
+
+
+def download_nemotron(
+    variant: str = "gguf",
+    hub: str = "hf",
+    proxy: str = "system",
+    progress_cb=None,
+) -> str:
+    """Download NVIDIA Nemotron 3.5 ASR weights from HuggingFace.
+
+    variant:
+        "gguf" (default, aliases "nemo-speech"/"auto"): downloads the official
+            742 MB Q8_0 GGUF file into ./models/nemotron/.
+        "transformers" (alias "hf"): downloads the full HuggingFace checkpoint
+            into ./models/huggingface/hub/.
+    """
+    norm_variant = (variant or "gguf").strip().lower()
+    if norm_variant in ("gguf", "nemo-speech", "auto"):
+        mode = "gguf"
+    elif norm_variant in ("transformers", "hf"):
+        mode = "transformers"
+    else:
+        raise ValueError(
+            f"Unsupported Nemotron download variant: {variant!r} "
+            "(expected 'gguf' or 'transformers')"
+        )
+
+    if hub == "ms":
+        log.info("Nemotron 3.5 ASR is hosted on HuggingFace; using HuggingFace hub")
+
+    resolved = str(Path(MODELS_DIR).resolve())
+    hf_cache = os.path.join(resolved, "huggingface", "hub")
+    nemotron_dir = Path(resolved) / "nemotron"
+
+    with _proxy_env(proxy):
+        if mode == "gguf":
+            from huggingface_hub import hf_hub_download
+
+            nemotron_dir.mkdir(parents=True, exist_ok=True)
+            log.info(
+                f"Downloading {NEMOTRON_MODEL_ID}/{NEMOTRON_GGUF_FILENAME} from HuggingFace..."
+            )
+            _notify_progress(
+                progress_cb, f"Downloading {NEMOTRON_GGUF_FILENAME}...", 0.0
+            )
+            downloaded = hf_hub_download(
+                repo_id=NEMOTRON_MODEL_ID,
+                filename=NEMOTRON_GGUF_FILENAME,
+                local_dir=str(nemotron_dir),
+            )
+            _notify_progress(
+                progress_cb, f"Downloaded {NEMOTRON_GGUF_FILENAME}", 1.0
+            )
+            log.info(f"Nemotron GGUF downloaded: {downloaded}")
+            return str(downloaded)
+
+        from huggingface_hub import snapshot_download
+
+        log.info(f"Downloading {NEMOTRON_MODEL_ID} (Transformers) from HuggingFace...")
+        _notify_progress(
+            progress_cb, f"Downloading {NEMOTRON_MODEL_ID}...", 0.0
+        )
+        downloaded = snapshot_download(
+            repo_id=NEMOTRON_MODEL_ID,
+            cache_dir=hf_cache,
+            ignore_patterns=["*.gguf"],
+        )
+        _notify_progress(progress_cb, f"Downloaded {NEMOTRON_MODEL_ID}", 1.0)
+        log.info(f"Nemotron Transformers checkpoint downloaded: {downloaded}")
+        return str(downloaded)
+
+
 def download_asr(engine, model_size="medium", hub="ms", proxy="system"):
-    resolved = str(MODELS_DIR.resolve())
+    if engine == "nemotron":
+        variant = (
+            model_size
+            if model_size in ("gguf", "transformers", "hf", "nemo-speech")
+            else "gguf"
+        )
+        download_nemotron(variant=variant, hub=hub, proxy=proxy)
+        log.info(f"ASR model downloaded: {engine}")
+        return
+    resolved = str(Path(MODELS_DIR).resolve())
     ms_cache = os.path.join(resolved, "modelscope")
     hf_cache = os.path.join(resolved, "huggingface", "hub")
     with _proxy_env(proxy):
@@ -962,7 +1293,7 @@ def download_asr(engine, model_size="medium", hub="ms", proxy="system"):
                 raise ValueError(f"Invalid local faster-whisper model: {model_size}")
             from huggingface_hub import snapshot_download
 
-            model_id = f"Systran/faster-whisper-{model_size}"
+            model_id = whisper_repo_id(model_size)
             log.info(f"Downloading {model_id} from HuggingFace...")
             snapshot_download(repo_id=model_id, cache_dir=hf_cache)
     log.info(f"ASR model downloaded: {engine}")
@@ -989,10 +1320,16 @@ def neutralize_funasr_requirements(model_dir) -> None:
 
 
 def dir_size(path) -> int:
+    target = Path(path)
+    try:
+        if target.is_file():
+            return target.stat().st_size
+    except (OSError, PermissionError):
+        return 0
     total = 0
     seen: set[str] = set()
     try:
-        for f in Path(path).rglob("*"):
+        for f in target.rglob("*"):
             try:
                 if not f.is_file():
                     continue
@@ -1022,8 +1359,9 @@ def format_size(size_bytes: int) -> str:
 def get_cache_entries():
     """Scan ./models/ for cached models."""
     entries = []
-    hf_base = MODELS_DIR / "huggingface" / "hub"
-    torch_base = MODELS_DIR / "torch" / "hub"
+    models_dir = Path(MODELS_DIR)
+    hf_base = models_dir / "huggingface" / "hub"
+    torch_base = models_dir / "torch" / "hub"
 
     for entry in _CACHE_MODELS:
         if len(entry) == 3:
@@ -1039,8 +1377,34 @@ def get_cache_entries():
         if hf_path.exists():
             entries.append((f"{name} (HuggingFace)", hf_path))
 
+    nemotron_root = models_dir / "nemotron"
+    if nemotron_root.is_dir():
+        gguf_path = nemotron_root / NEMOTRON_GGUF_FILENAME
+        if gguf_path.exists() or gguf_path.is_symlink():
+            entries.append(("Nemotron 3.5 ASR (GGUF)", gguf_path))
+        try:
+            sherpa_dirs = sorted(
+                d
+                for d in nemotron_root.iterdir()
+                if d.is_dir()
+                and (
+                    d.name == _NEMOTRON_SHERPA_PREFIX
+                    or d.name.startswith(f"{_NEMOTRON_SHERPA_PREFIX}-")
+                )
+            )
+        except OSError:
+            sherpa_dirs = []
+        for sherpa_dir in sherpa_dirs:
+            suffix = sherpa_dir.name.removeprefix(_NEMOTRON_SHERPA_PREFIX).lstrip("-")
+            label = (
+                f"Nemotron 3.5 ASR (sherpa-onnx: {suffix})"
+                if suffix
+                else "Nemotron 3.5 ASR (sherpa-onnx)"
+            )
+            entries.append((label, sherpa_dir))
+
     for size in _WHISPER_SIZES:
-        hf_path = hf_base / f"models--Systran--faster-whisper-{size}"
+        hf_path = hf_base / _whisper_hf_dir_name(size)
         if hf_path.exists() and is_asr_cached("whisper", size, "hf"):
             entries.append((f"Whisper {size}", hf_path))
 
@@ -1054,3 +1418,118 @@ def get_cache_entries():
                 break
 
     return entries
+
+
+def get_cached_models() -> list[dict]:
+    """Return cached model entries as dicts with name, path, and size_bytes."""
+    return [
+        {
+            "name": name,
+            "path": str(path),
+            "size_bytes": dir_size(path),
+        }
+        for name, path in get_cache_entries()
+    ]
+
+
+def _is_within_models_dir(path: Path) -> bool:
+    models_root = Path(MODELS_DIR).resolve()
+    try:
+        candidate = (
+            (path.parent.resolve() / path.name)
+            if path.is_symlink()
+            else path.resolve()
+        )
+    except OSError:
+        return False
+    return candidate != models_root and candidate.is_relative_to(models_root)
+
+
+def _cleanup_nemotron_dir_if_empty() -> None:
+    nemotron_root = Path(MODELS_DIR) / "nemotron"
+    if not nemotron_root.is_dir():
+        return
+    try:
+        remaining = list(nemotron_root.iterdir())
+    except OSError:
+        return
+    non_meta = [p for p in remaining if p.name != ".cache"]
+    if non_meta:
+        return
+    cache_meta = nemotron_root / ".cache"
+    if cache_meta.exists():
+        try:
+            shutil.rmtree(cache_meta)
+        except OSError:
+            return
+    try:
+        nemotron_root.rmdir()
+    except OSError:
+        pass
+
+
+def _delete_single_path(path: Path) -> bool:
+    if not path.exists() and not path.is_symlink():
+        return False
+    if not _is_within_models_dir(path):
+        raise ValueError(f"Refusing to delete path outside MODELS_DIR: {path}")
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    else:
+        shutil.rmtree(path)
+    _cleanup_nemotron_dir_if_empty()
+    log.info(f"Deleted cached model: {path}")
+    return True
+
+
+def delete_cached_model(target) -> bool:
+    """Delete a cached model by path, entry dict/tuple, display name, or engine key."""
+    if isinstance(target, dict) and "path" in target:
+        target = target["path"]
+    elif isinstance(target, tuple) and len(target) == 2:
+        target = target[1]
+
+    if isinstance(target, str):
+        candidate_path = Path(target)
+        if not os.path.isabs(target) and not candidate_path.exists() and not candidate_path.is_symlink():
+            key = target.strip().lower()
+            if not key:
+                return False
+            matched: list[Path] = []
+            for name, path in get_cache_entries():
+                name_low = name.lower()
+                if (
+                    name_low == key
+                    or (key == "nemotron" and name_low.startswith("nemotron"))
+                    or (key == "anime-whisper" and name_low.startswith("anime-whisper"))
+                    or (key == "silero-vad" and name_low == "silero vad")
+                    or (
+                        key.startswith("whisper-")
+                        and name_low == f"whisper {key.removeprefix('whisper-')}"
+                    )
+                ):
+                    matched.append(path)
+            deleted_any = False
+            for path in matched:
+                if _delete_single_path(path):
+                    deleted_any = True
+            return deleted_any
+        return _delete_single_path(candidate_path)
+
+    if isinstance(target, os.PathLike):
+        return _delete_single_path(Path(target))
+
+    raise TypeError(f"Unsupported delete_cached_model target: {type(target).__name__}")
+
+
+def delete_all_models() -> list[Path]:
+    """Delete all cached models discovered under MODELS_DIR and return deleted paths."""
+    deleted: list[Path] = []
+    for _, path in get_cache_entries():
+        try:
+            if _delete_single_path(Path(path)):
+                deleted.append(Path(path))
+        except Exception as exc:
+            log.error(f"Failed to delete {path}: {exc}")
+    _cleanup_nemotron_dir_if_empty()
+    return deleted

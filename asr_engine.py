@@ -15,6 +15,20 @@ PAD_SECONDS_ENV = "LIVETRANS_WHISPER_PAD_SECONDS"
 
 LANGUAGE_NAMES = {**LANGUAGE_DISPLAY, "auto": "auto"}
 
+# Faster-whisper <=1.0.x does not bundle 'large-v3-turbo' in its built-in table;
+# mapping to the official CTranslate2 repo works across all faster-whisper versions.
+WHISPER_MODEL_REPOS = {
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+}
+
+
+def resolve_whisper_model_id(model_size: str) -> str:
+    """Resolve Whisper model size aliases to faster-whisper repo IDs when needed."""
+    if not model_size or os.path.isdir(str(model_size)):
+        return model_size
+    return WHISPER_MODEL_REPOS.get(str(model_size), model_size)
+
 
 class ASREngine:
     """Speech-to-text using faster-whisper."""
@@ -30,8 +44,9 @@ class ASREngine:
         pad_seconds=None,
     ):
         self.language = language if language != "auto" else None
+        resolved_model = resolve_whisper_model_id(model_size)
         self._model = WhisperModel(
-            model_size,
+            resolved_model,
             device=device,
             device_index=device_index,
             compute_type=compute_type,

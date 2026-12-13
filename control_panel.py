@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QColorDialog,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFontComboBox,
     QGridLayout,
@@ -29,11 +30,17 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from asr_nemotron import NEMOTRON_CHUNK_MS_OPTIONS, NEMOTRON_RUNTIMES
+from asr_openai import OPENAI_ASR_PRESETS, test_openai_asr_connection
 from benchmark import run_benchmark
 from dialogs import (
+    ConnectionTestThread,
+    ModelDownloadDialog,
     ModelEditDialog,
     available_screen_height,
+    format_connection_status,
     make_scroll_area,
+    start_connection_test_thread,
 )
 from model_manager import (
     DEFAULT_FUNASR_MODEL,
@@ -44,6 +51,9 @@ from model_manager import (
     funasr_supports_padding,
     format_size,
     get_cache_entries,
+    get_nemotron_gguf_path,
+    get_nemotron_hf_dir,
+    get_nemotron_sherpa_dir,
     list_local_faster_whisper_models,
     migrate_funasr_settings,
     normalize_funasr_model_key,
@@ -62,6 +72,37 @@ from subtitle_window import _DEFAULT_TARGET_LANG, _is_traditional_chinese_locale
 log = logging.getLogger("LiveTranslate.Panel")
 
 SETTINGS_FILE = Path(__file__).parent / "user_settings.json"
+
+_WHISPER_DISPLAY_ORDER = (
+    "tiny",
+    "base",
+    "small",
+    "medium",
+    "large-v3-turbo",
+    "large-v3",
+)
+
+_NEMOTRON_RUNTIME_LABELS = {
+    "nemo-speech": "NeMo-Speech.cpp (GGUF)",
+    "transformers": "Transformers (PyTorch)",
+    "sherpa-onnx": "sherpa-onnx (INT8 ONNX)",
+}
+
+
+def _normalize_engine_key(engine: str | None) -> str:
+    if engine == "remote":
+        return "remote-whisper"
+    return str(engine or "funasr")
+
+
+def _parse_nemotron_chunk_ms(value, default: int = 560) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    if parsed in NEMOTRON_CHUNK_MS_OPTIONS:
+        return parsed
+    return min(NEMOTRON_CHUNK_MS_OPTIONS, key=lambda opt: abs(opt - parsed))
 
 
 def _load_saved_settings() -> dict | None:
@@ -104,6 +145,9 @@ class ControlPanel(QWidget):
         self._config = config
         self._settings_lock = threading.RLock()
         self._before_cache_delete_cb = None
+        self._nemotron_dl_dlg: ModelDownloadDialog | None = None
+        self._openai_asr_test_thread: ConnectionTestThread | None = None
+        self._openai_asr_test_req_id = 0
         self.setWindowTitle(t("window_control_panel"))
         self.setMinimumSize(480, 420)
         self.resize(520, min(650, available_screen_height(self)))
@@ -122,7 +166,7 @@ class ControlPanel(QWidget):
                 "silence_mode": "auto",
                 "silence_duration": 0.8,
                 "asr_language": config["asr"].get("language", "auto"),
-                "asr_engine": "funasr",
+                "asr_engine": config["asr"].get("asr_engine", "funasr"),
                 "funasr_model": config["asr"].get(
                     "funasr_model", DEFAULT_FUNASR_MODEL
                 ),
@@ -172,11 +216,60 @@ class ControlPanel(QWidget):
             "whisper_pad_seconds",
             config["asr"].get("whisper_pad_seconds", 0.5),
         )
+        asr_cfg = config.get("asr", {})
+        self._current_settings.setdefault(
+            "asr_engine",
+            asr_cfg.get("asr_engine", "funasr"),
+        )
+        self._current_settings.setdefault(
+            "nemotron_runtime",
+            asr_cfg.get("nemotron_runtime", "auto"),
+        )
+        if self._current_settings.get("nemotron_runtime") not in NEMOTRON_RUNTIMES:
+            self._current_settings["nemotron_runtime"] = "auto"
+        self._current_settings["nemotron_chunk_ms"] = _parse_nemotron_chunk_ms(
+            self._current_settings.get(
+                "nemotron_chunk_ms", asr_cfg.get("nemotron_chunk_ms", 560)
+            )
+        )
+        self._current_settings.setdefault(
+            "nemotron_server_url",
+            asr_cfg.get("nemotron_server_url", "http://127.0.0.1:8080/v1"),
+        )
+        self._current_settings.setdefault(
+            "nemotron_api_key",
+            asr_cfg.get("nemotron_api_key", ""),
+        )
+        self._current_settings.setdefault(
+            "openai_asr_preset",
+            asr_cfg.get("openai_asr_preset", "groq"),
+        )
+        self._current_settings.setdefault(
+            "openai_asr_api_base",
+            asr_cfg.get("openai_asr_api_base", "https://api.groq.com/openai/v1"),
+        )
+        self._current_settings.setdefault(
+            "openai_asr_api_key",
+            asr_cfg.get("openai_asr_api_key", ""),
+        )
+        self._current_settings.setdefault(
+            "openai_asr_model",
+            asr_cfg.get("openai_asr_model", "whisper-large-v3-turbo"),
+        )
+        self._current_settings.setdefault(
+            "openai_asr_proxy",
+            asr_cfg.get("openai_asr_proxy", "none"),
+        )
+        self._current_settings.setdefault(
+            "openai_asr_prompt",
+            asr_cfg.get("openai_asr_prompt", ""),
+        )
 
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
 
-        tabs.addTab(make_scroll_area(self._create_vad_tab()), t("tab_vad_asr"))
+        self._vad_tab = self._create_vad_tab()
+        tabs.addTab(make_scroll_area(self._vad_tab), t("tab_vad_asr"))
         tabs.addTab(
             make_scroll_area(self._create_translation_tab()), t("tab_translation")
         )
@@ -204,6 +297,10 @@ class ControlPanel(QWidget):
 
     def _fit_height(self):
         """Resize to content height, clamped to the screen (issue #39)."""
+        if hasattr(self, "_vad_tab") and self._vad_tab.layout() is not None:
+            self._vad_tab.layout().activate()
+        if self.layout() is not None:
+            self.layout().activate()
         h = min(self.sizeHint().height() + 20, available_screen_height(self))
         self.resize(self.width(), max(h, self.minimumHeight()))
 
@@ -221,21 +318,23 @@ class ControlPanel(QWidget):
 
         self._asr_engine = QComboBox()
         self._asr_engine.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self._asr_engine.addItems(
-            [
-                f"[{t('asr_accurate')}] Whisper (faster-whisper)",
-                f"[{t('asr_fast')}] FunASR",
-                "Anime-Whisper (ja, anime/galgame)",
-                "Remote Whisper (remote GPU server)",
-            ]
+        self._asr_engine.addItem(
+            f"[{t('asr_accurate')}] Whisper (faster-whisper)", "whisper"
         )
-        engine_map_idx = {
-            "whisper": 0,
-            "funasr": 1,
-            "anime-whisper": 2,
-            "remote-whisper": 3,
-        }
-        engine_idx = engine_map_idx.get(s.get("asr_engine"), 0)
+        self._asr_engine.addItem(f"[{t('asr_fast')}] FunASR", "funasr")
+        self._asr_engine.addItem(
+            "Anime-Whisper (ja, anime/galgame)", "anime-whisper"
+        )
+        self._asr_engine.addItem(t("asr_engine_nemotron"), "nemotron")
+        self._asr_engine.addItem(t("asr_engine_openai"), "openai-asr")
+        self._asr_engine.addItem(
+            "Remote Whisper (remote GPU server)", "remote-whisper"
+        )
+        default_engine = self._config.get("asr", {}).get("asr_engine", "funasr")
+        saved_engine_key = _normalize_engine_key(s.get("asr_engine", default_engine))
+        engine_idx = self._asr_engine.findData(saved_engine_key)
+        if engine_idx < 0:
+            engine_idx = 0
         self._asr_engine.setCurrentIndex(engine_idx)
         asr_layout.addWidget(QLabel(t("label_engine")), 0, 0)
         asr_layout.addWidget(self._asr_engine, 0, 1)
@@ -415,12 +514,138 @@ class ControlPanel(QWidget):
         self._whisper_dl_btn.clicked.connect(self._download_whisper)
         whisper_layout.addWidget(self._whisper_dl_btn)
         layout.addWidget(self._whisper_group)
-        self._whisper_group.setVisible(engine_idx == 0)
-        self._asr_engine.currentIndexChanged.connect(
-            self._on_engine_changed_whisper_vis
+
+        # Nemotron 3.5 ASR settings — only visible when engine is Nemotron
+        self._nemotron_group = QGroupBox(t("nemotron_group"))
+        nemotron_layout = QGridLayout(self._nemotron_group)
+        nemotron_layout.setColumnStretch(0, 1)
+        nemotron_layout.setColumnMinimumWidth(1, 180)
+
+        self._nemotron_runtime_combo = QComboBox()
+        self._nemotron_runtime_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self._on_engine_changed_whisper_vis(engine_idx)
-        self._update_whisper_size_label()
+        for rt_key in NEMOTRON_RUNTIMES:
+            rt_label = (
+                t("nemotron_runtime_auto")
+                if rt_key == "auto"
+                else _NEMOTRON_RUNTIME_LABELS.get(rt_key, rt_key)
+            )
+            self._nemotron_runtime_combo.addItem(rt_label, rt_key)
+        self._nemotron_runtime_combo.currentIndexChanged.connect(self._auto_save)
+        nemotron_layout.addWidget(QLabel(t("nemotron_runtime")), 0, 0)
+        nemotron_layout.addWidget(self._nemotron_runtime_combo, 0, 1)
+
+        self._nemotron_chunk_combo = QComboBox()
+        for chunk_ms in NEMOTRON_CHUNK_MS_OPTIONS:
+            self._nemotron_chunk_combo.addItem(f"{chunk_ms} ms", int(chunk_ms))
+        self._nemotron_chunk_combo.currentIndexChanged.connect(self._auto_save)
+        nemotron_layout.addWidget(QLabel(t("nemotron_chunk_ms")), 1, 0)
+        nemotron_layout.addWidget(self._nemotron_chunk_combo, 1, 1)
+
+        self._nemotron_server_url_edit = QLineEdit()
+        self._nemotron_server_url_edit.setPlaceholderText("http://127.0.0.1:8080/v1")
+        self._nemotron_server_url_edit.editingFinished.connect(self._auto_save)
+        nemotron_layout.addWidget(QLabel(t("nemotron_server_url")), 2, 0)
+        nemotron_layout.addWidget(self._nemotron_server_url_edit, 2, 1)
+
+        self._nemotron_api_key_edit = QLineEdit()
+        self._nemotron_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._nemotron_api_key_edit.editingFinished.connect(self._auto_save)
+        nemotron_layout.addWidget(QLabel(t("nemotron_api_key")), 3, 0)
+        nemotron_layout.addWidget(self._nemotron_api_key_edit, 3, 1)
+
+        nemotron_dl_row = QHBoxLayout()
+        self._nemotron_dl_gguf_btn = QPushButton(t("nemotron_download_gguf"))
+        self._nemotron_dl_gguf_btn.clicked.connect(
+            lambda: self._download_nemotron("gguf")
+        )
+        self._nemotron_dl_hf_btn = QPushButton(t("nemotron_download_hf"))
+        self._nemotron_dl_hf_btn.clicked.connect(
+            lambda: self._download_nemotron("transformers")
+        )
+        nemotron_dl_row.addWidget(self._nemotron_dl_gguf_btn)
+        nemotron_dl_row.addWidget(self._nemotron_dl_hf_btn)
+        nemotron_layout.addLayout(nemotron_dl_row, 4, 0, 1, 2)
+
+        self._nemotron_status = QLabel("")
+        self._nemotron_status.setWordWrap(True)
+        self._nemotron_status.setStyleSheet("color: #888; font-size: 11px;")
+        nemotron_layout.addWidget(self._nemotron_status, 5, 0, 1, 2)
+
+        self._nemotron_hint_label = QLabel(t("nemotron_hint"))
+        self._nemotron_hint_label.setWordWrap(True)
+        self._nemotron_hint_label.setStyleSheet("color: #888; font-size: 11px;")
+        nemotron_layout.addWidget(self._nemotron_hint_label, 6, 0, 1, 2)
+        layout.addWidget(self._nemotron_group)
+
+        # OpenAI-Compatible ASR API settings — only visible when engine is openai-asr
+        self._openai_asr_group = QGroupBox(t("openai_asr_group"))
+        openai_asr_layout = QGridLayout(self._openai_asr_group)
+        openai_asr_layout.setColumnStretch(0, 1)
+        openai_asr_layout.setColumnMinimumWidth(1, 180)
+
+        self._openai_asr_preset_combo = QComboBox()
+        self._openai_asr_preset_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        for preset in OPENAI_ASR_PRESETS:
+            self._openai_asr_preset_combo.addItem(preset["label"], preset["id"])
+        openai_asr_layout.addWidget(QLabel(t("openai_asr_preset")), 0, 0)
+        openai_asr_layout.addWidget(self._openai_asr_preset_combo, 0, 1)
+
+        self._openai_asr_api_base_edit = QLineEdit()
+        self._openai_asr_api_base_edit.setPlaceholderText(
+            "https://api.groq.com/openai/v1"
+        )
+        self._openai_asr_api_base_edit.editingFinished.connect(self._auto_save)
+        openai_asr_layout.addWidget(QLabel(t("openai_asr_api_base")), 1, 0)
+        openai_asr_layout.addWidget(self._openai_asr_api_base_edit, 1, 1)
+
+        self._openai_asr_api_key_edit = QLineEdit()
+        self._openai_asr_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._openai_asr_api_key_edit.editingFinished.connect(self._auto_save)
+        openai_asr_layout.addWidget(QLabel(t("openai_asr_api_key")), 2, 0)
+        openai_asr_layout.addWidget(self._openai_asr_api_key_edit, 2, 1)
+
+        self._openai_asr_model_edit = QLineEdit()
+        self._openai_asr_model_edit.setPlaceholderText("whisper-large-v3-turbo")
+        self._openai_asr_model_edit.editingFinished.connect(self._auto_save)
+        openai_asr_layout.addWidget(QLabel(t("openai_asr_model")), 3, 0)
+        openai_asr_layout.addWidget(self._openai_asr_model_edit, 3, 1)
+
+        self._openai_asr_proxy_mode = QComboBox()
+        self._openai_asr_proxy_mode.addItem(t("proxy_none"), "none")
+        self._openai_asr_proxy_mode.addItem(t("proxy_system"), "system")
+        self._openai_asr_proxy_mode.addItem(t("proxy_custom"), "custom")
+        openai_asr_layout.addWidget(QLabel(t("openai_asr_proxy")), 4, 0)
+        openai_asr_layout.addWidget(self._openai_asr_proxy_mode, 4, 1)
+
+        self._openai_asr_proxy_url_label = QLabel(t("label_proxy_url"))
+        self._openai_asr_proxy_url_edit = QLineEdit()
+        self._openai_asr_proxy_url_edit.setPlaceholderText("http://127.0.0.1:7890")
+        self._openai_asr_proxy_url_edit.editingFinished.connect(self._auto_save)
+        openai_asr_layout.addWidget(self._openai_asr_proxy_url_label, 5, 0)
+        openai_asr_layout.addWidget(self._openai_asr_proxy_url_edit, 5, 1)
+
+        self._openai_asr_prompt_edit = QLineEdit()
+        self._openai_asr_prompt_edit.editingFinished.connect(self._auto_save)
+        openai_asr_layout.addWidget(QLabel(t("openai_asr_prompt")), 6, 0)
+        openai_asr_layout.addWidget(self._openai_asr_prompt_edit, 6, 1)
+
+        openai_test_row = QHBoxLayout()
+        self._openai_asr_test_btn = QPushButton(t("btn_test_connection"))
+        self._openai_asr_test_btn.clicked.connect(self._test_openai_asr_connection)
+        openai_test_row.addWidget(self._openai_asr_test_btn)
+        openai_test_row.addStretch(1)
+        openai_asr_layout.addLayout(openai_test_row, 7, 0, 1, 2)
+
+        self._openai_asr_test_status = QLabel("")
+        self._openai_asr_test_status.setWordWrap(True)
+        self._openai_asr_test_status.setStyleSheet("color: #888; font-size: 11px;")
+        self._openai_asr_test_status.hide()
+        openai_asr_layout.addWidget(self._openai_asr_test_status, 8, 0, 1, 2)
+        layout.addWidget(self._openai_asr_group)
 
         # Remote ASR server URL — only visible when engine is Remote Whisper
         self._remote_group = QGroupBox("Remote ASR Server")
@@ -433,7 +658,20 @@ class ControlPanel(QWidget):
         self._remote_url_edit.editingFinished.connect(self._auto_save)
         remote_layout.addWidget(self._remote_url_edit, 1)
         layout.addWidget(self._remote_group)
-        self._remote_group.setVisible(engine_idx == 3)
+
+        self._load_settings(s)
+        self._openai_asr_preset_combo.currentIndexChanged.connect(
+            self._on_openai_asr_preset_changed
+        )
+        self._openai_asr_proxy_mode.currentIndexChanged.connect(
+            self._on_openai_asr_proxy_mode_changed
+        )
+        self._asr_engine.currentIndexChanged.connect(
+            self._on_engine_changed_whisper_vis
+        )
+        self._on_engine_changed_whisper_vis(engine_idx)
+        self._update_whisper_size_label()
+        self._update_nemotron_cache_status()
 
         mode_group = QGroupBox(t("group_vad_mode"))
         mode_layout = QVBoxLayout(mode_group)
@@ -1183,14 +1421,173 @@ class ControlPanel(QWidget):
         """Get the language code from the ASR language combo (stored as userData)."""
         return self._asr_lang.currentData() or "auto"
 
-    def _on_engine_changed_whisper_vis(self, index):
-        self._whisper_group.setVisible(index == 0)
-        is_funasr = index == 1
+    def _selected_asr_engine(self) -> str:
+        val = self._asr_engine.currentData()
+        return str(val) if val else "whisper"
+
+    def _load_settings(self, settings: dict | None = None):
+        """Populate engine-specific ASR controls from a settings dict without saving."""
+        s = settings if settings is not None else self._current_settings
+        asr_cfg = self._config.get("asr", {})
+
+        if hasattr(self, "_asr_engine"):
+            default_engine = asr_cfg.get("asr_engine", "funasr")
+            engine_key = _normalize_engine_key(s.get("asr_engine", default_engine))
+            idx = self._asr_engine.findData(engine_key)
+            if idx >= 0:
+                self._asr_engine.blockSignals(True)
+                self._asr_engine.setCurrentIndex(idx)
+                self._asr_engine.blockSignals(False)
+
+        if hasattr(self, "_nemotron_runtime_combo"):
+            runtime = s.get(
+                "nemotron_runtime", asr_cfg.get("nemotron_runtime", "auto")
+            )
+            rt_idx = self._nemotron_runtime_combo.findData(runtime)
+            self._nemotron_runtime_combo.blockSignals(True)
+            self._nemotron_runtime_combo.setCurrentIndex(rt_idx if rt_idx >= 0 else 0)
+            self._nemotron_runtime_combo.blockSignals(False)
+
+        if hasattr(self, "_nemotron_chunk_combo"):
+            chunk_ms = _parse_nemotron_chunk_ms(
+                s.get("nemotron_chunk_ms", asr_cfg.get("nemotron_chunk_ms", 560))
+            )
+            chunk_idx = self._nemotron_chunk_combo.findData(chunk_ms)
+            if chunk_idx < 0:
+                chunk_idx = self._nemotron_chunk_combo.findData(560)
+            self._nemotron_chunk_combo.blockSignals(True)
+            self._nemotron_chunk_combo.setCurrentIndex(
+                chunk_idx if chunk_idx >= 0 else 0
+            )
+            self._nemotron_chunk_combo.blockSignals(False)
+
+        if hasattr(self, "_nemotron_server_url_edit"):
+            self._nemotron_server_url_edit.blockSignals(True)
+            self._nemotron_server_url_edit.setText(
+                str(
+                    s.get(
+                        "nemotron_server_url",
+                        asr_cfg.get(
+                            "nemotron_server_url", "http://127.0.0.1:8080/v1"
+                        ),
+                    )
+                    or ""
+                )
+            )
+            self._nemotron_server_url_edit.blockSignals(False)
+
+        if hasattr(self, "_nemotron_api_key_edit"):
+            self._nemotron_api_key_edit.blockSignals(True)
+            self._nemotron_api_key_edit.setText(
+                str(
+                    s.get(
+                        "nemotron_api_key",
+                        asr_cfg.get("nemotron_api_key", ""),
+                    )
+                    or ""
+                )
+            )
+            self._nemotron_api_key_edit.blockSignals(False)
+
+        if hasattr(self, "_openai_asr_preset_combo"):
+            preset_id = s.get(
+                "openai_asr_preset", asr_cfg.get("openai_asr_preset", "groq")
+            )
+            p_idx = self._openai_asr_preset_combo.findData(preset_id)
+            if p_idx < 0:
+                p_idx = self._openai_asr_preset_combo.findData("custom")
+            self._openai_asr_preset_combo.blockSignals(True)
+            self._openai_asr_preset_combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
+            self._openai_asr_preset_combo.blockSignals(False)
+
+        if hasattr(self, "_openai_asr_api_base_edit"):
+            self._openai_asr_api_base_edit.blockSignals(True)
+            self._openai_asr_api_base_edit.setText(
+                str(
+                    s.get(
+                        "openai_asr_api_base",
+                        asr_cfg.get(
+                            "openai_asr_api_base", "https://api.groq.com/openai/v1"
+                        ),
+                    )
+                    or ""
+                )
+            )
+            self._openai_asr_api_base_edit.blockSignals(False)
+
+        if hasattr(self, "_openai_asr_api_key_edit"):
+            self._openai_asr_api_key_edit.blockSignals(True)
+            self._openai_asr_api_key_edit.setText(
+                str(
+                    s.get(
+                        "openai_asr_api_key",
+                        asr_cfg.get("openai_asr_api_key", ""),
+                    )
+                    or ""
+                )
+            )
+            self._openai_asr_api_key_edit.blockSignals(False)
+
+        if hasattr(self, "_openai_asr_model_edit"):
+            self._openai_asr_model_edit.blockSignals(True)
+            self._openai_asr_model_edit.setText(
+                str(
+                    s.get(
+                        "openai_asr_model",
+                        asr_cfg.get("openai_asr_model", "whisper-large-v3-turbo"),
+                    )
+                    or ""
+                )
+            )
+            self._openai_asr_model_edit.blockSignals(False)
+
+        if hasattr(self, "_openai_asr_proxy_mode"):
+            proxy_val = str(
+                s.get("openai_asr_proxy", asr_cfg.get("openai_asr_proxy", "none"))
+                or "none"
+            ).strip()
+            self._openai_asr_proxy_mode.blockSignals(True)
+            self._openai_asr_proxy_url_edit.blockSignals(True)
+            if proxy_val == "system":
+                self._openai_asr_proxy_mode.setCurrentIndex(1)
+                self._openai_asr_proxy_url_edit.setText("")
+                is_custom = False
+            elif proxy_val in ("none", ""):
+                self._openai_asr_proxy_mode.setCurrentIndex(0)
+                self._openai_asr_proxy_url_edit.setText("")
+                is_custom = False
+            else:
+                self._openai_asr_proxy_mode.setCurrentIndex(2)
+                self._openai_asr_proxy_url_edit.setText(proxy_val)
+                is_custom = True
+            self._openai_asr_proxy_url_label.setVisible(is_custom)
+            self._openai_asr_proxy_url_edit.setVisible(is_custom)
+            self._openai_asr_proxy_url_edit.setEnabled(is_custom)
+            self._openai_asr_proxy_mode.blockSignals(False)
+            self._openai_asr_proxy_url_edit.blockSignals(False)
+
+        if hasattr(self, "_openai_asr_prompt_edit"):
+            self._openai_asr_prompt_edit.blockSignals(True)
+            self._openai_asr_prompt_edit.setText(
+                str(
+                    s.get(
+                        "openai_asr_prompt",
+                        asr_cfg.get("openai_asr_prompt", ""),
+                    )
+                    or ""
+                )
+            )
+            self._openai_asr_prompt_edit.blockSignals(False)
+
+    def _on_engine_changed_whisper_vis(self, _index=None):
+        engine = self._selected_asr_engine()
+        is_whisper = engine == "whisper"
+        is_funasr = engine == "funasr"
+        self._whisper_group.setVisible(is_whisper)
         if hasattr(self, "_funasr_model_combo"):
             self._funasr_model_label.setVisible(is_funasr)
             self._funasr_model_combo.setVisible(is_funasr)
         if hasattr(self, "_whisper_pad_seconds"):
-            is_whisper = index == 0
             self._whisper_pad_label.setVisible(is_whisper)
             self._whisper_pad_seconds.setVisible(is_whisper)
         if hasattr(self, "_sensevoice_pad_seconds"):
@@ -1199,10 +1596,186 @@ class ControlPanel(QWidget):
             )
             self._sensevoice_pad_label.setVisible(show_funasr_pad)
             self._sensevoice_pad_seconds.setVisible(show_funasr_pad)
+        if hasattr(self, "_nemotron_group"):
+            is_nemotron = engine == "nemotron"
+            self._nemotron_group.setVisible(is_nemotron)
+            if is_nemotron:
+                self._update_nemotron_cache_status()
+        if hasattr(self, "_openai_asr_group"):
+            self._openai_asr_group.setVisible(engine == "openai-asr")
         if hasattr(self, "_remote_group"):
-            self._remote_group.setVisible(index == 3)
-        # Resize window to fit content after whisper group visibility change
+            self._remote_group.setVisible(engine == "remote-whisper")
+        # Resize window to fit content after engine group visibility change
         QTimer.singleShot(0, self._fit_height)
+
+    def _update_nemotron_cache_status(self):
+        if not hasattr(self, "_nemotron_status"):
+            return
+        cached_parts = []
+        if get_nemotron_gguf_path():
+            cached_parts.append("GGUF")
+        if get_nemotron_hf_dir():
+            cached_parts.append("HF")
+        if get_nemotron_sherpa_dir():
+            cached_parts.append("sherpa-onnx")
+        if cached_parts:
+            self._nemotron_status.setText(
+                f"{t('whisper_already_cached')}: {', '.join(cached_parts)}"
+            )
+            self._nemotron_status.setStyleSheet("color: #4a4; font-size: 11px;")
+            self._nemotron_status.show()
+        else:
+            self._nemotron_status.setText("")
+            self._nemotron_status.hide()
+
+    def _download_nemotron(self, variant: str):
+        if self._nemotron_dl_dlg is not None and self._nemotron_dl_dlg.isVisible():
+            self._nemotron_dl_dlg.raise_()
+            self._nemotron_dl_dlg.activateWindow()
+            return
+        with self._settings_lock:
+            hub = self._current_settings.get("hub", "hf")
+            proxy = self._current_settings.get("download_proxy", "system")
+        if variant == "gguf":
+            missing = [
+                {
+                    "name": "Nemotron 3.5 ASR (GGUF)",
+                    "type": "nemotron-gguf",
+                    "variant": "gguf",
+                }
+            ]
+        else:
+            missing = [
+                {
+                    "name": "Nemotron 3.5 ASR (HF)",
+                    "type": "nemotron-hf",
+                    "variant": "transformers",
+                }
+            ]
+        dlg = ModelDownloadDialog(missing, hub=hub, proxy=proxy, parent=self)
+        self._nemotron_dl_dlg = dlg
+        self._nemotron_dl_gguf_btn.setEnabled(False)
+        self._nemotron_dl_hf_btn.setEnabled(False)
+        try:
+            result = dlg.exec()
+        finally:
+            self._nemotron_dl_dlg = None
+            if hasattr(self, "_nemotron_dl_gguf_btn"):
+                self._nemotron_dl_gguf_btn.setEnabled(True)
+            if hasattr(self, "_nemotron_dl_hf_btn"):
+                self._nemotron_dl_hf_btn.setEnabled(True)
+        self._update_nemotron_cache_status()
+        if result == QDialog.DialogCode.Accepted:
+            if hasattr(self, "_cache_list"):
+                self._refresh_cache()
+            if self._selected_asr_engine() == "nemotron":
+                self._auto_save()
+
+    def _detach_openai_asr_test_thread(self):
+        thread = self._openai_asr_test_thread
+        self._openai_asr_test_thread = None
+        if thread is not None:
+            try:
+                thread.result_ready.disconnect(self._on_openai_asr_test_result)
+            except (TypeError, RuntimeError):
+                pass
+            thread.requestInterruption()
+
+    def _on_openai_asr_preset_changed(self, _index: int):
+        # Invalidate any in-flight connection test so stale responses cannot overwrite the new preset
+        self._openai_asr_test_req_id += 1
+        self._detach_openai_asr_test_thread()
+        if hasattr(self, "_openai_asr_test_btn"):
+            self._openai_asr_test_btn.setEnabled(True)
+            self._openai_asr_test_btn.setText(t("btn_test_connection"))
+
+        preset_id = self._openai_asr_preset_combo.currentData()
+        if preset_id and preset_id != "custom":
+            preset = next(
+                (p for p in OPENAI_ASR_PRESETS if p.get("id") == preset_id), None
+            )
+            if preset:
+                self._openai_asr_api_base_edit.blockSignals(True)
+                self._openai_asr_model_edit.blockSignals(True)
+                self._openai_asr_api_base_edit.setText(preset.get("api_base", ""))
+                self._openai_asr_model_edit.setText(preset.get("model", ""))
+                self._openai_asr_api_base_edit.blockSignals(False)
+                self._openai_asr_model_edit.blockSignals(False)
+                notes = preset.get("notes", "")
+                if notes:
+                    self._openai_asr_preset_combo.setToolTip(notes)
+            if hasattr(self, "_openai_asr_test_status"):
+                self._openai_asr_test_status.hide()
+        self._auto_save()
+
+    def _on_openai_asr_proxy_mode_changed(self, _index: int):
+        is_custom = self._openai_asr_proxy_mode.currentData() == "custom"
+        self._openai_asr_proxy_url_label.setVisible(is_custom)
+        self._openai_asr_proxy_url_edit.setVisible(is_custom)
+        self._openai_asr_proxy_url_edit.setEnabled(is_custom)
+        QTimer.singleShot(0, self._fit_height)
+        self._auto_save()
+
+    def _get_openai_asr_proxy(self) -> str:
+        if not hasattr(self, "_openai_asr_proxy_mode"):
+            return "none"
+        mode = self._openai_asr_proxy_mode.currentData()
+        if mode == "system":
+            return "system"
+        if mode == "custom":
+            return self._openai_asr_proxy_url_edit.text().strip() or "none"
+        return "none"
+
+    def _test_openai_asr_connection(self):
+        api_base = self._openai_asr_api_base_edit.text().strip()
+        api_key = self._openai_asr_api_key_edit.text().strip()
+        model = self._openai_asr_model_edit.text().strip()
+        proxy = self._get_openai_asr_proxy()
+
+        self._openai_asr_test_req_id += 1
+        req_id = self._openai_asr_test_req_id
+        self._detach_openai_asr_test_thread()
+
+        self._openai_asr_test_btn.setEnabled(False)
+        self._openai_asr_test_btn.setText(t("testing_connection"))
+        self._openai_asr_test_status.setText(t("testing_connection"))
+        self._openai_asr_test_status.setStyleSheet("color: #888; font-size: 11px;")
+        self._openai_asr_test_status.show()
+
+        self._openai_asr_test_thread = start_connection_test_thread(
+            request_id=req_id,
+            probe_fn=test_openai_asr_connection,
+            api_base=api_base,
+            api_key=api_key,
+            model=model,
+            proxy=proxy,
+            on_result=self._on_openai_asr_test_result,
+        )
+
+    def _on_openai_asr_test_result(
+        self, req_id: int, ok: bool, message: str, models: list[str]
+    ):
+        if req_id != self._openai_asr_test_req_id:
+            return
+        self._openai_asr_test_thread = None
+        try:
+            self._openai_asr_test_btn.setEnabled(True)
+            self._openai_asr_test_btn.setText(t("btn_test_connection"))
+            self._openai_asr_test_status.setText(
+                format_connection_status(ok, message, models)
+            )
+            self._openai_asr_test_status.setStyleSheet(
+                "color: #4a4; font-size: 11px;"
+                if ok
+                else "color: #d66; font-size: 11px;"
+            )
+            self._openai_asr_test_status.show()
+            if ok and models and not self._openai_asr_model_edit.text().strip():
+                self._openai_asr_model_edit.setText(models[0])
+                self._auto_save()
+            QTimer.singleShot(0, self._fit_height)
+        except RuntimeError:
+            pass
 
     def _selected_funasr_model(self) -> str:
         value = self._funasr_model_combo.currentData()
@@ -1220,7 +1793,11 @@ class ControlPanel(QWidget):
 
     def _populate_whisper_models(self, saved_value: str):
         self._whisper_size_combo.clear()
+        ordered_sizes = [s for s in _WHISPER_DISPLAY_ORDER if s in _WHISPER_SIZES]
         for size in _WHISPER_SIZES:
+            if size not in ordered_sizes:
+                ordered_sizes.append(size)
+        for size in ordered_sizes:
             self._whisper_size_combo.addItem(size, size)
 
         local_prefix = t("whisper_local_prefix")
@@ -1298,7 +1875,6 @@ class ControlPanel(QWidget):
         missing = [m for m in missing if m["type"] != "silero-vad"]
         if not missing:
             return
-        from dialogs import ModelDownloadDialog
 
         dlg = ModelDownloadDialog(missing, hub=hub, proxy=proxy, parent=self)
         if dlg.exec() == dlg.DialogCode.Accepted:
@@ -1559,18 +2135,58 @@ class ControlPanel(QWidget):
             self._prompt_preset.blockSignals(False)
 
     def _apply_settings(self):
-        engine_map = {
-            0: "whisper",
-            1: "funasr",
-            2: "anime-whisper",
-            3: "remote-whisper",
-        }
         asr_lang = self._get_asr_lang_code()
-        asr_engine = engine_map.get(self._asr_engine.currentIndex(), "whisper")
+        asr_engine = self._selected_asr_engine()
         funasr_model = self._selected_funasr_model()
         remote_url = (
             self._remote_url_edit.text().strip()
             if hasattr(self, "_remote_url_edit")
+            else ""
+        )
+        nemotron_runtime = (
+            str(self._nemotron_runtime_combo.currentData() or "auto")
+            if hasattr(self, "_nemotron_runtime_combo")
+            else "auto"
+        )
+        nemotron_chunk_ms = (
+            _parse_nemotron_chunk_ms(self._nemotron_chunk_combo.currentData())
+            if hasattr(self, "_nemotron_chunk_combo")
+            else 560
+        )
+        nemotron_server_url = (
+            self._nemotron_server_url_edit.text().strip() or "http://127.0.0.1:8080/v1"
+            if hasattr(self, "_nemotron_server_url_edit")
+            else "http://127.0.0.1:8080/v1"
+        )
+        nemotron_api_key = (
+            self._nemotron_api_key_edit.text().strip()
+            if hasattr(self, "_nemotron_api_key_edit")
+            else ""
+        )
+        openai_asr_preset = (
+            str(self._openai_asr_preset_combo.currentData() or "custom")
+            if hasattr(self, "_openai_asr_preset_combo")
+            else "groq"
+        )
+        openai_asr_api_base = (
+            self._openai_asr_api_base_edit.text().strip()
+            if hasattr(self, "_openai_asr_api_base_edit")
+            else ""
+        )
+        openai_asr_api_key = (
+            self._openai_asr_api_key_edit.text().strip()
+            if hasattr(self, "_openai_asr_api_key_edit")
+            else ""
+        )
+        openai_asr_model = (
+            self._openai_asr_model_edit.text().strip()
+            if hasattr(self, "_openai_asr_model_edit")
+            else ""
+        )
+        openai_asr_proxy = self._get_openai_asr_proxy()
+        openai_asr_prompt = (
+            self._openai_asr_prompt_edit.text().strip()
+            if hasattr(self, "_openai_asr_prompt_edit")
             else ""
         )
         whisper_model = self._selected_whisper_model()
@@ -1606,6 +2222,16 @@ class ControlPanel(QWidget):
             self._current_settings["funasr_model"] = funasr_model
             if remote_url:
                 self._current_settings["remote_asr_url"] = remote_url
+            self._current_settings["nemotron_runtime"] = nemotron_runtime
+            self._current_settings["nemotron_chunk_ms"] = nemotron_chunk_ms
+            self._current_settings["nemotron_server_url"] = nemotron_server_url
+            self._current_settings["nemotron_api_key"] = nemotron_api_key
+            self._current_settings["openai_asr_preset"] = openai_asr_preset
+            self._current_settings["openai_asr_api_base"] = openai_asr_api_base
+            self._current_settings["openai_asr_api_key"] = openai_asr_api_key
+            self._current_settings["openai_asr_model"] = openai_asr_model
+            self._current_settings["openai_asr_proxy"] = openai_asr_proxy
+            self._current_settings["openai_asr_prompt"] = openai_asr_prompt
             self._current_settings["whisper_model_size"] = whisper_model
             self._current_settings["asr_device"] = asr_device
             self._current_settings["audio_device"] = audio_device
@@ -1626,7 +2252,13 @@ class ControlPanel(QWidget):
         safe = {
             k: v
             for k, v in snapshot.items()
-            if k not in ("models", "system_prompt")
+            if k
+            not in (
+                "models",
+                "system_prompt",
+                "nemotron_api_key",
+                "openai_asr_api_key",
+            )
         }
         log.info(f"Settings applied: {safe}")
         self.settings_changed.emit(snapshot)
@@ -1650,6 +2282,11 @@ class ControlPanel(QWidget):
             if 0 <= idx < len(models):
                 return dict(models[idx])
         return None
+
+    def closeEvent(self, event):
+        self._openai_asr_test_req_id += 1
+        self._detach_openai_asr_test_thread()
+        super().closeEvent(event)
 
     def has_saved_settings(self) -> bool:
         return SETTINGS_FILE.exists()

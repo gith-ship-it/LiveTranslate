@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Lint with ruff
+        run: uvx ruff check --select F,E,W --ignore E501,E402 *.py funasr_nano/*.py tests/*.py
+
+      - name: Run tests
+        run: uv run --python 3.12 --with pytest --with pytest-xdist --with pyyaml --with openai --with httpx --with numpy --with yasbd-lib pytest tests -v

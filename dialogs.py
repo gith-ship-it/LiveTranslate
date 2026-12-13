@@ -5,7 +5,7 @@ import sys
 import threading
 from pathlib import Path
 
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QApplication,
@@ -29,7 +29,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from model_manager import download_asr, download_silero
+from model_manager import download_asr, download_nemotron, download_silero
+from translator import OPENAI_LLM_PRESETS, test_openai_chat_connection
 import i18n
 from i18n import t, is_china_mainland_locale
 
@@ -84,6 +85,160 @@ def make_scroll_area(content: QWidget) -> QScrollArea:
     area.setFrameShape(QFrame.Shape.NoFrame)
     area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     return area
+
+
+_ACTIVE_TEST_THREADS_LOCK = threading.Lock()
+_ACTIVE_TEST_THREADS: set["ConnectionTestThread"] = set()
+
+
+class ConnectionTestThread(QObject):
+    """Daemon-thread connection probe with Qt signal marshaling.
+
+    Using a daemon Python thread instead of a raw QThread avoids Qt's fatal
+    "QThread: Destroyed while thread is still running" abort if the user quits
+    while an unreachable host is still timing out.
+    """
+
+    result_ready = pyqtSignal(int, bool, str, list)
+    finished = pyqtSignal()
+
+    def __init__(
+        self,
+        request_id: int,
+        probe_fn,
+        api_base: str,
+        api_key: str = "",
+        model: str = "",
+        proxy: str = "none",
+        timeout: float = 8.0,
+    ):
+        super().__init__()
+        self._request_id = request_id
+        self._probe_fn = probe_fn
+        self._api_base = api_base
+        self._api_key = api_key
+        self._model = model
+        self._proxy = proxy
+        self._timeout = timeout
+        self._interrupted = threading.Event()
+        self._worker: threading.Thread | None = None
+
+    def requestInterruption(self):
+        self._interrupted.set()
+
+    def isInterruptionRequested(self) -> bool:
+        return self._interrupted.is_set()
+
+    def isRunning(self) -> bool:
+        return self._worker is not None and self._worker.is_alive()
+
+    def wait(self, msecs: int = 0) -> bool:
+        worker = self._worker
+        if worker is None:
+            return True
+        timeout = None if msecs <= 0 else msecs / 1000.0
+        worker.join(timeout=timeout)
+        return not worker.is_alive()
+
+    def start(self):
+        self._worker = threading.Thread(
+            target=self._run,
+            name=f"ConnectionTest-{self._request_id}",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _run(self):
+        try:
+            ok, msg, models = self._probe_fn(
+                self._api_base,
+                api_key=self._api_key,
+                model=self._model,
+                proxy=self._proxy,
+                timeout=self._timeout,
+            )
+            models_list = list(models) if models else []
+        except Exception as exc:
+            ok, msg, models_list = False, str(exc), []
+        try:
+            if not self._interrupted.is_set():
+                self.result_ready.emit(
+                    self._request_id, bool(ok), str(msg or ""), models_list
+                )
+        except RuntimeError:
+            pass
+        finally:
+            try:
+                self.finished.emit()
+            except RuntimeError:
+                pass
+            with _ACTIVE_TEST_THREADS_LOCK:
+                _ACTIVE_TEST_THREADS.discard(self)
+
+
+def start_connection_test_thread(
+    request_id: int,
+    probe_fn,
+    api_base: str,
+    api_key: str = "",
+    model: str = "",
+    proxy: str = "none",
+    timeout: float = 8.0,
+    on_result=None,
+) -> ConnectionTestThread:
+    """Create, retain until finished, and start a ConnectionTestThread."""
+    thread = ConnectionTestThread(
+        request_id=request_id,
+        probe_fn=probe_fn,
+        api_base=api_base,
+        api_key=api_key,
+        model=model,
+        proxy=proxy,
+        timeout=timeout,
+    )
+    if on_result is not None:
+        thread.result_ready.connect(on_result, Qt.ConnectionType.QueuedConnection)
+    with _ACTIVE_TEST_THREADS_LOCK:
+        _ACTIVE_TEST_THREADS.add(thread)
+    thread.finished.connect(thread.deleteLater, Qt.ConnectionType.QueuedConnection)
+    thread.start()
+    return thread
+
+
+def shutdown_connection_test_threads(timeout_ms: int = 500) -> None:
+    """Interrupt all active connection test threads and wait briefly on app exit."""
+    with _ACTIVE_TEST_THREADS_LOCK:
+        active = list(_ACTIVE_TEST_THREADS)
+    for t_obj in active:
+        try:
+            t_obj.requestInterruption()
+        except Exception:
+            pass
+    for t_obj in active:
+        try:
+            if t_obj.isRunning():
+                t_obj.wait(timeout_ms)
+        except Exception:
+            pass
+
+
+def format_connection_status(ok: bool, message: str, models: list[str]) -> str:
+    """Format a concise inline status string for connection tests."""
+    if ok:
+        if models:
+            preview = ", ".join(models[:5])
+            suffix = f" (+{len(models) - 5})" if len(models) > 5 else ""
+            return f"{t('connection_ok')} ({len(models)}): {preview}{suffix}"
+        ok_label = t("connection_ok")
+        cleaned = (message or "").strip()
+        if cleaned:
+            if cleaned.lower().startswith(ok_label.strip().lower()):
+                return cleaned
+            return f"{ok_label}: {cleaned}"
+        return ok_label
+    fail_label = t("connection_failed")
+    cleaned = (message or "").strip()
+    return f"{fail_label}: {cleaned}" if cleaned else fail_label
 
 SETTINGS_FILE = None  # set by control_panel on import
 _save_settings = None  # set by control_panel on import
@@ -674,6 +829,19 @@ class ModelDownloadDialog(QDialog):
                     download_asr(
                         "whisper", model_size=size, hub=self._hub, proxy=self._proxy
                     )
+                elif m["type"] == "nemotron":
+                    variant = m.get("variant", "gguf")
+                    download_nemotron(
+                        variant=variant, hub=self._hub, proxy=self._proxy
+                    )
+                elif m["type"] == "nemotron-gguf":
+                    download_nemotron(
+                        variant="gguf", hub=self._hub, proxy=self._proxy
+                    )
+                elif m["type"] in ("nemotron-hf", "nemotron-transformers"):
+                    download_nemotron(
+                        variant="transformers", hub=self._hub, proxy=self._proxy
+                    )
         except Exception as e:
             self._error = str(e)
             log.error(f"Download failed: {e}", exc_info=True)
@@ -703,6 +871,11 @@ class ModelEditDialog(QDialog):
         )
         self.setMinimumWidth(500)
 
+        self._test_thread: ConnectionTestThread | None = None
+        self._test_request_id = 0
+        self._closing = False
+        self._last_preset_name = ""
+
         root = QVBoxLayout(self)
         content = QWidget()
         content_layout = QVBoxLayout(content)
@@ -713,11 +886,36 @@ class ModelEditDialog(QDialog):
         basic_group.setFlat(True)
         layout = QFormLayout(basic_group)
 
+        self._preset_combo = QComboBox()
+        self._preset_combo.setToolTip(t("llm_preset_apply_hint"))
+        for preset in OPENAI_LLM_PRESETS:
+            self._preset_combo.addItem(preset["label"], preset["id"])
+        custom_preset_idx = self._preset_combo.findData("custom")
+        if custom_preset_idx >= 0:
+            self._preset_combo.setCurrentIndex(custom_preset_idx)
+
         self._name = QLineEdit()
         self._api_base = QLineEdit()
         self._api_key = QLineEdit()
         self._api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self._model = QLineEdit()
+
+        self._model = QComboBox()
+        self._model.setEditable(True)
+        self._model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._model.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._test_btn = QPushButton(t("btn_fetch_models"))
+        self._test_btn.clicked.connect(self._test_and_fetch_models)
+        model_row = QHBoxLayout()
+        model_row.setContentsMargins(0, 0, 0, 0)
+        model_row.addWidget(self._model, 1)
+        model_row.addWidget(self._test_btn)
+
+        self._conn_status = QLabel("")
+        self._conn_status.setWordWrap(True)
+        self._conn_status.setStyleSheet("color: #888; font-size: 11px;")
+        self._conn_status.hide()
 
         self._proxy_mode = QComboBox()
         self._proxy_mode.addItems(
@@ -762,10 +960,12 @@ class ModelEditDialog(QDialog):
         price_row.addWidget(QLabel(t("label_output_price")))
         price_row.addWidget(self._output_price)
 
+        layout.addRow(t("llm_preset"), self._preset_combo)
         layout.addRow(t("label_display_name"), self._name)
         layout.addRow(t("label_api_base"), self._api_base)
         layout.addRow(t("label_api_key"), self._api_key)
-        layout.addRow(t("label_model"), self._model)
+        layout.addRow(t("label_model"), model_row)
+        layout.addRow("", self._conn_status)
         layout.addRow(t("label_proxy"), self._proxy_mode)
         layout.addRow(t("label_proxy_url"), self._proxy_url)
         layout.addRow(t("label_pricing"), price_row)
@@ -843,10 +1043,17 @@ class ModelEditDialog(QDialog):
 
         # --- Populate from model_data ---
         if model_data:
-            self._name.setText(model_data.get("name", ""))
-            self._api_base.setText(model_data.get("api_base", ""))
-            self._api_key.setText(model_data.get("api_key", ""))
-            self._model.setText(model_data.get("model", ""))
+            self._name.setText(model_data.get("name") or "")
+            api_base_val = model_data.get("api_base") or ""
+            self._api_base.setText(api_base_val)
+            self._api_key.setText(model_data.get("api_key") or "")
+            self._model.setCurrentText(model_data.get("model") or "")
+            matched_preset_id = self._match_preset_id(api_base_val)
+            matched_idx = self._preset_combo.findData(matched_preset_id)
+            if matched_idx >= 0:
+                self._preset_combo.setCurrentIndex(matched_idx)
+                if matched_preset_id != "custom":
+                    self._last_preset_name = self._preset_combo.currentText()
             proxy = model_data.get("proxy", "none")
             if proxy == "system":
                 self._proxy_mode.setCurrentIndex(1)
@@ -886,6 +1093,8 @@ class ModelEditDialog(QDialog):
                 except (TypeError, ValueError):
                     pass
 
+        self._preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -894,6 +1103,147 @@ class ModelEditDialog(QDialog):
         root.addWidget(buttons)
         hint = self.sizeHint()
         self.resize(hint.width(), min(hint.height(), available_screen_height(self)))
+
+    @staticmethod
+    def _match_preset_id(api_base: str) -> str:
+        norm = (api_base or "").strip().rstrip("/").lower()
+        if not norm:
+            return "custom"
+        for preset in OPENAI_LLM_PRESETS:
+            if preset.get("id") == "custom":
+                continue
+            preset_base = (preset.get("api_base") or "").strip().rstrip("/").lower()
+            if preset_base and preset_base == norm:
+                return preset["id"]
+        return "custom"
+
+    def _on_preset_changed(self, _index: int):
+        # Invalidate any in-flight connection test so stale responses cannot overwrite the new preset
+        self._test_request_id += 1
+        self._detach_test_thread(mark_closing=False)
+        self._test_btn.setEnabled(True)
+        self._test_btn.setText(t("btn_fetch_models"))
+
+        preset_id = self._preset_combo.currentData()
+        if not preset_id or preset_id == "custom":
+            return
+        preset = next(
+            (p for p in OPENAI_LLM_PRESETS if p.get("id") == preset_id), None
+        )
+        if not preset:
+            return
+
+        preset_names = {
+            p["label"] for p in OPENAI_LLM_PRESETS if p.get("id") != "custom"
+        }
+        preset_names.update(
+            p["model"] for p in OPENAI_LLM_PRESETS if p.get("model")
+        )
+        if self._last_preset_name:
+            preset_names.add(self._last_preset_name)
+        cur_name = self._name.text().strip()
+        if not cur_name or cur_name in preset_names:
+            self._name.setText(preset["label"])
+            self._last_preset_name = preset["label"]
+
+        self._api_base.setText(preset.get("api_base", ""))
+        self._model.blockSignals(True)
+        self._model.clear()
+        self._model.setCurrentText(preset.get("model", ""))
+        self._model.blockSignals(False)
+        self._conn_status.hide()
+        style_idx = self._thinking_style.findData(
+            preset.get("thinking_style", "auto")
+        )
+        if style_idx >= 0:
+            self._thinking_style.setCurrentIndex(style_idx)
+
+    def _current_proxy(self) -> str:
+        proxy_idx = self._proxy_mode.currentIndex()
+        if proxy_idx == 1:
+            return "system"
+        if proxy_idx == 2:
+            return self._proxy_url.text().strip() or "none"
+        return "none"
+
+    def _test_and_fetch_models(self):
+        api_base = self._api_base.text().strip()
+        api_key = self._api_key.text().strip()
+        model = self._model.currentText().strip()
+        proxy = self._current_proxy()
+
+        self._test_request_id += 1
+        req_id = self._test_request_id
+        self._detach_test_thread(mark_closing=False)
+
+        self._test_btn.setEnabled(False)
+        self._test_btn.setText(t("testing_connection"))
+        self._conn_status.setText(t("testing_connection"))
+        self._conn_status.setStyleSheet("color: #888; font-size: 11px;")
+        self._conn_status.show()
+
+        self._test_thread = start_connection_test_thread(
+            request_id=req_id,
+            probe_fn=test_openai_chat_connection,
+            api_base=api_base,
+            api_key=api_key,
+            model=model,
+            proxy=proxy,
+            on_result=self._on_test_result,
+        )
+
+    def _on_test_result(
+        self, req_id: int, ok: bool, message: str, models: list[str]
+    ):
+        if self._closing or req_id != self._test_request_id:
+            return
+        self._test_thread = None
+        self._test_btn.setEnabled(True)
+        self._test_btn.setText(t("btn_fetch_models"))
+        self._conn_status.setText(format_connection_status(ok, message, models))
+        self._conn_status.setStyleSheet(
+            "color: #4a4; font-size: 11px;"
+            if ok
+            else "color: #d66; font-size: 11px;"
+        )
+        self._conn_status.show()
+        if ok and models:
+            current_text = self._model.currentText().strip()
+            self._model.blockSignals(True)
+            self._model.clear()
+            self._model.addItems(models)
+            if current_text:
+                idx = self._model.findText(current_text)
+                if idx >= 0:
+                    self._model.setCurrentIndex(idx)
+                else:
+                    self._model.setCurrentText(current_text)
+            else:
+                self._model.setCurrentIndex(0)
+            self._model.blockSignals(False)
+
+    def _detach_test_thread(self, mark_closing: bool = True):
+        if mark_closing:
+            self._closing = True
+            self._test_request_id += 1
+        thread = self._test_thread
+        self._test_thread = None
+        if thread is not None:
+            try:
+                thread.result_ready.disconnect(self._on_test_result)
+            except (TypeError, RuntimeError):
+                pass
+            thread.requestInterruption()
+            if thread.isRunning():
+                thread.wait(50)
+
+    def closeEvent(self, event):
+        self._detach_test_thread(mark_closing=True)
+        super().closeEvent(event)
+
+    def done(self, result):
+        self._detach_test_thread(mark_closing=True)
+        super().done(result)
 
     def _make_override_row(self, widget):
         """Build a [checkbox + widget] row that disables the widget when unchecked."""
@@ -933,18 +1283,12 @@ class ModelEditDialog(QDialog):
         self.accept()
 
     def get_data(self) -> dict:
-        proxy_idx = self._proxy_mode.currentIndex()
-        if proxy_idx == 1:
-            proxy = "system"
-        elif proxy_idx == 2:
-            proxy = self._proxy_url.text().strip() or "none"
-        else:
-            proxy = "none"
+        proxy = self._current_proxy()
         result = {
             "name": self._name.text().strip(),
             "api_base": self._api_base.text().strip(),
             "api_key": self._api_key.text().strip(),
-            "model": self._model.text().strip(),
+            "model": self._model.currentText().strip(),
             "proxy": proxy,
         }
         if self._no_system_role.isChecked():

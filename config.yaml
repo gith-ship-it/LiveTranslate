@@ -9,9 +9,9 @@ audio:
   chunk_duration: 0.032
 
 asr:
-  # ASR engine: whisper, funasr, anime-whisper
+  # ASR engine: funasr, whisper, anime-whisper, nemotron, openai-asr, remote
   asr_engine: "funasr"
-  # Model size: tiny, base, small, medium, large-v3
+  # Whisper model size: tiny, base, small, medium, large-v3, large-v3-turbo
   model_size: "medium"
   # FunASR model: sensevoice-small, funasr-nano-2512, funasr-mlt-nano-2512
   funasr_model: "sensevoice-small"
@@ -31,6 +31,25 @@ asr:
   sensevoice_pad_seconds: 0.5
   # faster-whisper input padding bucket in seconds (0 = disabled)
   whisper_pad_seconds: 0.5
+  # Nemotron 3.5 ASR (nvidia/nemotron-3.5-asr-streaming-0.6b) settings
+  # Runtime: auto, nemo-speech, transformers, sherpa-onnx
+  nemotron_runtime: "auto"
+  # Streaming latency window in ms: 80, 160, 320, 560, 1120
+  nemotron_chunk_ms: 560
+  # Local or remote NeMo-Speech.cpp OpenAI-compatible server URL
+  nemotron_server_url: "http://127.0.0.1:8080/v1"
+  # Optional API key for NeMo-Speech server (leave empty for local server)
+  nemotron_api_key: ""
+  # Direct OpenAI-format ASR API (/v1/audio/transcriptions) settings
+  # Preset: openai, groq, siliconflow, nemo-speech, local-whisper, custom
+  openai_asr_preset: "groq"
+  openai_asr_api_base: "https://api.groq.com/openai/v1"
+  openai_asr_api_key: ""
+  openai_asr_model: "whisper-large-v3-turbo"
+  # Proxy: none, system, or custom URL (e.g. http://127.0.0.1:7890)
+  openai_asr_proxy: "none"
+  # Optional prompt hint for transcription
+  openai_asr_prompt: ""
 
 translation:
   # OpenAI-compatible API settings

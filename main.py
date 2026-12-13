@@ -12,6 +12,7 @@ import gc
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import yaml
 import time
+from urllib.parse import urlsplit
 import numpy as np
 from pathlib import Path
 from datetime import datetime
@@ -43,6 +44,16 @@ import torch  # noqa: F401
 from audio_capture import AudioCapture
 from vad_processor import VADProcessor
 from asr_client import ASRClient, ASRWorkerError, ASRWorkerExited, ASRWorkerTimeout
+from text_segmentation import (
+    _segmenter_cache as _TEXT_SEGMENTER_CACHE,
+    _infer_segmenter_lang,
+    _normalize_yasbd_lang,
+    _get_segmenter,
+    _split_sentences,
+    _is_short_utterance,
+    _strip_committed_overlap,
+    _is_noise_text,
+)
 from translator import Translator, RepetitionError
 from transcript_writer import TranscriptWriter
 
@@ -86,6 +97,70 @@ from i18n import (
 )
 
 _NO_PENDING = object()
+
+_ASR_RELOAD_KEYS = (
+    "asr_engine",
+    "asr_device",
+    "whisper_model_size",
+    "model_size",
+    "funasr_model",
+    "hub",
+    "download_proxy",
+    "remote_asr_url",
+    "nemotron_runtime",
+    "nemotron_chunk_ms",
+    "nemotron_server_url",
+    "nemotron_api_key",
+    "openai_asr_preset",
+    "openai_asr_api_base",
+    "openai_asr_api_key",
+    "openai_asr_model",
+    "openai_asr_proxy",
+    "openai_asr_prompt",
+)
+
+
+def _is_loopback_url(url: str) -> bool:
+    if not url:
+        return True
+    try:
+        host = (urlsplit(url.strip()).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in ("", "127.0.0.1", "localhost", "::1")
+
+
+def _is_nemotron_server_reachable(server_url: str, proxy: str = "none") -> bool:
+    """Return True if a running NeMo-Speech server responds on /ready or /health."""
+    if not server_url:
+        return False
+    try:
+        from asr_nemotron import _probe_nemo_speech_server
+
+        if _is_loopback_url(server_url):
+            return _probe_nemo_speech_server(server_url, proxy="none", timeout=0.5)
+        return _probe_nemo_speech_server(server_url, proxy=proxy, timeout=1.5)
+    except Exception:
+        pass
+    return False
+
+
+def _should_skip_nemotron_download(
+    runtime: str, server_url: str, proxy: str = "none"
+) -> bool:
+    """Return True when Nemotron should connect directly without forcing a local download."""
+    rt = (runtime or "auto").strip().lower()
+    if rt == "sherpa-onnx":
+        return True
+    if rt == "nemo-speech":
+        if _is_nemotron_server_reachable(server_url, proxy=proxy):
+            return True
+        if server_url and not _is_loopback_url(server_url):
+            return True
+        return False
+    if rt == "auto":
+        return _is_nemotron_server_reachable(server_url, proxy=proxy)
+    return False
 
 
 def setup_logging():
@@ -442,22 +517,18 @@ class LiveTranslateApp(QObject):
             self._transcript.set_enabled(settings["auto_save_transcript"])
         # Switch ASR engine LAST so lightweight settings are already applied even if
         # _switch_asr_engine spins a modal Qt event loop during download/load.
-        if any(
-            key in settings
-            for key in (
-                "asr_engine",
-                "asr_device",
-                "whisper_model_size",
-                "funasr_model",
-                "hub",
-                "remote_asr_url",
+        if any(key in settings for key in _ASR_RELOAD_KEYS):
+            effective_settings = (
+                {**self._panel.get_settings(), **settings}
+                if self._panel is not None
+                else dict(settings)
             )
-        ):
             self._switch_asr_engine(
-                settings.get(
+                effective_settings.get(
                     "asr_engine",
                     self._asr_type or self._config["asr"].get("asr_engine", "funasr"),
-                )
+                ),
+                settings=effective_settings,
             )
 
     def _mark_asr_unavailable(self, reason: str, client=None):
@@ -567,9 +638,10 @@ class LiveTranslateApp(QObject):
 
     def _load_engine_client(self, config: dict):
         """Build the ASR backend for a worker config. Local engines run in an isolated
-        worker subprocess (ASRClient); remote-whisper is a thin in-process HTTP client
-        that needs no subprocess isolation (no native deps, no GPU model to load)."""
-        if config.get("engine_type") == "remote-whisper":
+        worker subprocess (ASRClient); remote-whisper and openai-asr are thin in-process
+        HTTP clients that need no subprocess isolation (no native deps, 0 VRAM)."""
+        engine_type = config.get("engine_type")
+        if engine_type in ("remote-whisper", "remote"):
             from asr_remote import RemoteASREngine
 
             url = config.get("remote_asr_url") or "http://127.0.0.1:8765"
@@ -577,6 +649,23 @@ class LiveTranslateApp(QObject):
             language = config.get("language")
             if language:
                 engine.set_language(language)
+            return engine
+        if engine_type == "openai-asr":
+            from asr_openai import OpenAIASREngine
+
+            engine = OpenAIASREngine(
+                api_base=config.get("openai_asr_api_base", ""),
+                api_key=config.get("openai_asr_api_key", ""),
+                model=config.get("openai_asr_model", "whisper-large-v3-turbo"),
+                language=config.get("language", "auto"),
+                proxy=config.get("openai_asr_proxy", "none"),
+                prompt=config.get("openai_asr_prompt", ""),
+            )
+            try:
+                engine.start()
+            except Exception:
+                engine.shutdown()
+                raise
             return engine
         return self._load_asr_client(config)
 
@@ -663,47 +752,302 @@ class LiveTranslateApp(QObject):
             except Exception as e:
                 log.debug(f"Error closing previous translator: {e}")
 
-    def _switch_asr_engine(self, engine_type: str):
-        settings = self._panel.get_settings() if self._panel else {}
-        engine_type, funasr_model = normalize_asr_engine_selection(
-            engine_type, settings.get("funasr_model", self._funasr_model_key)
-        )
-        device = settings.get("asr_device", self._asr_device)
-        default_hub = "ms" if is_china_mainland_locale() else "hf"
-        hub = default_hub
-        download_proxy = "system"
-        if self._panel:
-            hub = settings.get("hub", default_hub)
-            download_proxy = settings.get("download_proxy", "system")
+    @staticmethod
+    def _format_asr_device_label(
+        engine_type: str | None, config: dict | None
+    ) -> str:
+        cfg = config or {}
+        if engine_type in ("remote-whisper", "remote"):
+            return cfg.get("remote_asr_url") or "remote"
+        if engine_type == "openai-asr":
+            api_base = cfg.get("openai_asr_api_base") or ""
+            if api_base:
+                try:
+                    parsed = urlsplit(api_base)
+                    host = parsed.hostname or ""
+                    if host:
+                        return f"{host}:{parsed.port}" if parsed.port else host
+                except ValueError:
+                    pass
+            return "API"
+        if engine_type == "nemotron":
+            rt = cfg.get("nemotron_runtime") or "auto"
+            dev = cfg.get("device") or "cuda"
+            return f"{dev} / {rt}"
+        return cfg.get("device") or ""
 
-        model_size = self._config["asr"]["model_size"]
-        if self._panel:
-            model_size = settings.get("whisper_model_size", model_size)
+    @staticmethod
+    def _asr_signature_for_config(config: dict) -> tuple:
+        engine_type = config.get("engine_type")
+        if engine_type == "whisper":
+            return (
+                engine_type,
+                config.get("model_size"),
+                config.get("device"),
+                config.get("hub"),
+                config.get("compute_type"),
+            )
+        if engine_type == "funasr":
+            return (
+                engine_type,
+                config.get("funasr_model"),
+                config.get("device"),
+                config.get("hub"),
+                config.get("compute_type"),
+            )
+        if engine_type in ("remote-whisper", "remote"):
+            return (
+                "remote-whisper",
+                config.get("remote_asr_url"),
+            )
+        if engine_type == "openai-asr":
+            return (
+                engine_type,
+                config.get("openai_asr_api_base"),
+                config.get("openai_asr_api_key"),
+                config.get("openai_asr_model"),
+                config.get("openai_asr_proxy"),
+                config.get("openai_asr_prompt"),
+            )
+        if engine_type == "nemotron":
+            return (
+                engine_type,
+                config.get("nemotron_runtime"),
+                config.get("nemotron_chunk_ms"),
+                config.get("nemotron_server_url"),
+                config.get("nemotron_api_key"),
+                config.get("device"),
+                config.get("proxy"),
+            )
+        return (
+            engine_type,
+            engine_type,
+            config.get("device"),
+            config.get("hub"),
+            config.get("compute_type"),
+        )
+
+    @classmethod
+    def _asr_config_changed(
+        cls, old_config: dict | None, new_config: dict | None
+    ) -> bool:
+        if not old_config or not new_config:
+            return old_config != new_config
+        return cls._asr_signature_for_config(
+            old_config
+        ) != cls._asr_signature_for_config(new_config)
+
+    def _build_asr_config(
+        self, engine_type: str | dict | None = None, settings: dict | None = None
+    ) -> dict:
+        """Build the normalized ASR worker/client configuration dict from settings."""
+        if isinstance(engine_type, dict) and settings is None:
+            settings, engine_type = engine_type, None
+        if settings is None:
+            panel = getattr(self, "_panel", None)
+            if panel is not None:
+                settings = panel.get_settings()
+            else:
+                lock = getattr(self, "_snapshot_lock", None)
+                if lock is not None:
+                    with lock:
+                        settings = dict(getattr(self, "_settings_snapshot", {}))
+                else:
+                    settings = dict(getattr(self, "_settings_snapshot", {}))
+        asr_cfg = getattr(self, "_config", {}).get("asr", {})
+        raw_engine = (
+            engine_type
+            if engine_type is not None
+            else settings.get(
+                "asr_engine",
+                getattr(self, "_asr_type", None) or asr_cfg.get("asr_engine", "funasr"),
+            )
+        )
+        norm_engine, funasr_model = normalize_asr_engine_selection(
+            raw_engine,
+            settings.get(
+                "funasr_model",
+                getattr(self, "_funasr_model_key", DEFAULT_FUNASR_MODEL),
+            ),
+        )
+        if norm_engine == "remote":
+            norm_engine = "remote-whisper"
+
+        device = settings.get(
+            "asr_device",
+            getattr(self, "_asr_device", asr_cfg.get("device", "cuda")),
+        )
+        default_hub = "ms" if is_china_mainland_locale() else "hf"
+        hub = settings.get("hub", default_hub)
+        download_proxy = settings.get("download_proxy", "system")
+
+        model_size = settings.get(
+            "whisper_model_size",
+            settings.get("model_size", asr_cfg.get("model_size", "medium")),
+        )
         model_path = None
         cache_model_key = model_size
-        if engine_type == "whisper":
+        if norm_engine == "whisper":
             model_path = resolve_custom_whisper_model(model_size)
             if model_path:
                 cache_model_key = model_path
-        elif engine_type == "funasr":
+        elif norm_engine == "funasr":
             cache_model_key = funasr_model
 
-        remote_asr_url = settings.get(
-            "remote_asr_url",
-            self._config["asr"].get("remote_asr_url", "http://127.0.0.1:8765"),
+        remote_asr_url = (
+            settings.get(
+                "remote_asr_url",
+                asr_cfg.get("remote_asr_url", "http://127.0.0.1:8765"),
+            )
+            or "http://127.0.0.1:8765"
+        ).strip()
+
+        nemotron_runtime = (
+            settings.get(
+                "nemotron_runtime",
+                asr_cfg.get("nemotron_runtime", "auto"),
+            )
+            or "auto"
+        ).strip()
+        if norm_engine == "nemotron":
+            cache_model_key = nemotron_runtime
+        try:
+            nemotron_chunk_ms = int(
+                settings.get(
+                    "nemotron_chunk_ms",
+                    asr_cfg.get("nemotron_chunk_ms", 560),
+                )
+            )
+        except (TypeError, ValueError):
+            nemotron_chunk_ms = 560
+        nemotron_server_url = (
+            settings.get(
+                "nemotron_server_url",
+                asr_cfg.get("nemotron_server_url", "http://127.0.0.1:8080/v1"),
+            )
+            or "http://127.0.0.1:8080/v1"
+        ).strip()
+        nemotron_api_key = (
+            settings.get(
+                "nemotron_api_key",
+                asr_cfg.get("nemotron_api_key", ""),
+            )
+            or ""
         )
 
-        compute = self._config["asr"]["compute_type"]
-        if engine_type == "whisper":
-            signature_model = cache_model_key
-        elif engine_type == "funasr":
-            signature_model = funasr_model
-        elif engine_type == "remote-whisper":
-            # URL is part of the identity so editing it triggers a reconnect.
-            signature_model = remote_asr_url
-        else:
-            signature_model = engine_type
-        signature = (engine_type, signature_model, device, hub, compute)
+        openai_asr_preset = (
+            settings.get(
+                "openai_asr_preset",
+                asr_cfg.get("openai_asr_preset", "groq"),
+            )
+            or "groq"
+        ).strip()
+        openai_asr_api_base = (
+            settings.get(
+                "openai_asr_api_base",
+                asr_cfg.get("openai_asr_api_base", "https://api.groq.com/openai/v1"),
+            )
+            or ""
+        ).strip()
+        openai_asr_api_key = (
+            settings.get(
+                "openai_asr_api_key",
+                asr_cfg.get("openai_asr_api_key", ""),
+            )
+            or ""
+        )
+        openai_asr_model = (
+            settings.get(
+                "openai_asr_model",
+                asr_cfg.get("openai_asr_model", "whisper-large-v3-turbo"),
+            )
+            or ""
+        ).strip()
+        openai_asr_proxy = (
+            settings.get(
+                "openai_asr_proxy",
+                asr_cfg.get("openai_asr_proxy", "none"),
+            )
+            or "none"
+        ).strip()
+        openai_asr_prompt = (
+            settings.get(
+                "openai_asr_prompt",
+                asr_cfg.get("openai_asr_prompt", ""),
+            )
+            or ""
+        )
+
+        compute = asr_cfg.get("compute_type", "float16")
+        display_name = ASR_DISPLAY_NAMES.get(norm_engine, norm_engine)
+        if norm_engine == "whisper":
+            display_model = (
+                local_faster_whisper_display_name(model_size)
+                if model_path
+                else model_size
+            ) or Path(model_size).name
+            display_name = f"Whisper {display_model}"
+        elif norm_engine == "funasr":
+            display_name = funasr_display_name(funasr_model)
+        elif norm_engine == "openai-asr":
+            display_name = (
+                f"OpenAI API ({openai_asr_model})"
+                if openai_asr_model
+                else ASR_DISPLAY_NAMES.get("openai-asr", "OpenAI API ASR")
+            )
+
+        return {
+            "engine_type": norm_engine,
+            "funasr_model": funasr_model,
+            "model_size": cache_model_key,
+            "whisper_model_size": model_size,
+            "device": device,
+            "compute_type": compute,
+            "hub": hub,
+            "proxy": download_proxy,
+            "language": settings.get(
+                "asr_language", asr_cfg.get("language", "auto")
+            ),
+            "pad_seconds": (
+                settings.get(
+                    "sensevoice_pad_seconds",
+                    asr_cfg.get("sensevoice_pad_seconds", 0.5),
+                )
+                if norm_engine == "funasr"
+                else settings.get(
+                    "whisper_pad_seconds",
+                    asr_cfg.get("whisper_pad_seconds", 0.5),
+                )
+                if norm_engine == "whisper"
+                else None
+            ),
+            "download_root": str((MODELS_DIR / "huggingface" / "hub").resolve()),
+            "display_name": display_name,
+            "remote_asr_url": remote_asr_url,
+            "nemotron_runtime": nemotron_runtime,
+            "nemotron_chunk_ms": nemotron_chunk_ms,
+            "nemotron_server_url": nemotron_server_url,
+            "nemotron_api_key": nemotron_api_key,
+            "openai_asr_preset": openai_asr_preset,
+            "openai_asr_api_base": openai_asr_api_base,
+            "openai_asr_api_key": openai_asr_api_key,
+            "openai_asr_model": openai_asr_model,
+            "openai_asr_proxy": openai_asr_proxy,
+            "openai_asr_prompt": openai_asr_prompt,
+        }
+
+    def _switch_asr_engine(self, engine_type: str, settings: dict | None = None):
+        worker_config = self._build_asr_config(engine_type, settings=settings)
+        engine_type = worker_config["engine_type"]
+        funasr_model = worker_config["funasr_model"]
+        device = worker_config["device"]
+        hub = worker_config["hub"]
+        download_proxy = worker_config["proxy"]
+        cache_model_key = worker_config["model_size"]
+        model_size = worker_config["whisper_model_size"]
+        display_name = worker_config["display_name"]
+        signature = self._asr_signature_for_config(worker_config)
+        device_label = self._format_asr_device_label(engine_type, worker_config)
 
         with self._asr_lock:
             current_asr = self._asr
@@ -712,7 +1056,12 @@ class LiveTranslateApp(QObject):
                 and current_asr is not None
                 and current_asr.status == "ready"
             )
-            if current_ready and self._asr_signature == signature:
+            same_config = (
+                not self._asr_config_changed(self._asr_config, worker_config)
+                if self._asr_config is not None
+                else self._asr_signature == signature
+            )
+            if current_ready and same_config:
                 return
             if not current_ready:
                 self._asr_ready = False
@@ -725,49 +1074,28 @@ class LiveTranslateApp(QObject):
             self._vad.flush()
             self._vad._reset()
 
-        cached = is_asr_cached(engine_type, cache_model_key, hub)
-        display_name = ASR_DISPLAY_NAMES.get(engine_type, engine_type)
-        if engine_type == "whisper":
-            display_model = (
-                local_faster_whisper_display_name(model_size)
-                if model_path
-                else model_size
-            ) or Path(model_size).name
-            display_name = f"Whisper {display_model}"
-        elif engine_type == "funasr":
-            display_name = funasr_display_name(funasr_model)
+        needs_local_download_check = engine_type not in (
+            "openai-asr",
+            "remote-whisper",
+            "remote",
+        )
+        if engine_type == "nemotron" and _should_skip_nemotron_download(
+            worker_config["nemotron_runtime"],
+            worker_config["nemotron_server_url"],
+            download_proxy,
+        ):
+            needs_local_download_check = False
+
+        cached = (
+            is_asr_cached(engine_type, cache_model_key, hub)
+            if needs_local_download_check
+            else True
+        )
 
         parent = (
             self._panel if self._panel and self._panel.isVisible() else self._overlay
         )
 
-        worker_config = {
-            "engine_type": engine_type,
-            "funasr_model": funasr_model,
-            "model_size": cache_model_key,
-            "device": device,
-            "compute_type": compute,
-            "hub": hub,
-            "language": settings.get(
-                "asr_language", self._config["asr"].get("language", "auto")
-            ),
-            "pad_seconds": (
-                settings.get(
-                    "sensevoice_pad_seconds",
-                    self._config["asr"].get("sensevoice_pad_seconds", 0.5),
-                )
-                if engine_type == "funasr"
-                else settings.get(
-                    "whisper_pad_seconds",
-                    self._config["asr"].get("whisper_pad_seconds", 0.5),
-                )
-                if engine_type == "whisper"
-                else None
-            ),
-            "download_root": str((MODELS_DIR / "huggingface" / "hub").resolve()),
-            "display_name": display_name,
-            "remote_asr_url": remote_asr_url,
-        }
         target_state = {
             "type": engine_type,
             "signature": signature,
@@ -780,9 +1108,7 @@ class LiveTranslateApp(QObject):
             else self._whisper_model_size,
             "config": worker_config,
             "display_name": display_name,
-            "device_label": (
-                remote_asr_url if engine_type == "remote-whisper" else device
-            ),
+            "device_label": device_label,
         }
 
         if not cached:
@@ -813,8 +1139,8 @@ class LiveTranslateApp(QObject):
                 "config": old_config,
                 "display_name": (old_config or {}).get("display_name"),
                 "device_label": (
-                    (old_config or {}).get("remote_asr_url")
-                    if self._asr_type == "remote-whisper"
+                    self._format_asr_device_label(self._asr_type, old_config)
+                    if old_config is not None
                     else self._asr_device
                 ),
             }
@@ -884,9 +1210,9 @@ class LiveTranslateApp(QObject):
                     if _is_aborted():
                         return
                     load_error[0] = str(e)
-                    # A remote server that is simply down is an expected, user-actionable
-                    # condition, not a bug, so skip the noisy traceback for it.
-                    expected = isinstance(e, ConnectionError)
+                    # A remote server that is simply down or an invalid API URL is an expected,
+                    # user-actionable condition, not a bug, so skip the noisy traceback for it.
+                    expected = isinstance(e, (ConnectionError, ValueError))
                     log.error(
                         f"Failed to load ASR worker: {e}", exc_info=not expected
                     )
@@ -981,7 +1307,7 @@ class LiveTranslateApp(QObject):
                 self._overlay.update_asr_device(
                     f"{display_name} [{target_state['device_label']}]"
                 )
-            log.info(f"ASR worker ready: {engine_type} on {device}")
+            log.info(f"ASR worker ready: {engine_type} on {target_state['device_label']}")
             return
 
         if restored_client is not None:
@@ -1005,7 +1331,8 @@ class LiveTranslateApp(QObject):
             )
             log.info(
                 f"Previous ASR worker restored: "
-                f"{old_state.get('type')} on {old_state.get('device')}"
+                f"{old_state.get('type')} on "
+                f"{old_state.get('device_label', old_state.get('device'))}"
             )
             return
 
@@ -1284,7 +1611,7 @@ class LiveTranslateApp(QObject):
                 if self._start_worker_from_state(state, gen):
                     log.info(
                         f"ASR worker auto-restarted: {state.get('type')} on "
-                        f"{state.get('device')}"
+                        f"{state.get('device_label', state.get('device'))}"
                     )
                     return
                 with self._asr_lock:
@@ -1400,7 +1727,8 @@ class LiveTranslateApp(QObject):
             )
         if started:
             log.info(
-                f"ASR worker recycled: {state.get('type')} on {state.get('device')}"
+                f"ASR worker recycled: {state.get('type')} on "
+                f"{state.get('device_label', state.get('device'))}"
             )
         elif still_down:
             log.error("ASR worker recycle failed to restart")
@@ -1885,18 +2213,9 @@ class LiveTranslateApp(QObject):
             return
 
         original_text = result["text"].strip()
-        # Skip empty or punctuation-only ASR results
-        if not original_text or not any(c.isalnum() for c in original_text):
+        if _is_noise_text(original_text, seg_len):
             log.debug(
-                f"ASR returned empty/punctuation-only, skipping: '{result['text']}'"
-            )
-            return
-
-        # Skip suspiciously short text from long segments (likely noise)
-        alnum_chars = sum(1 for c in original_text if c.isalnum())
-        if seg_len >= 2.0 and alnum_chars <= 3:
-            log.debug(
-                f"Noise filter: {seg_len:.1f}s segment produced only '{original_text}', skipping"
+                f"Noise filter: {seg_len:.1f}s segment produced '{result['text']}', skipping"
             )
             return
 
@@ -1906,96 +2225,23 @@ class LiveTranslateApp(QObject):
 
     # ── Incremental ASR ──
 
-    _segmenter_cache = {}  # lang -> yasbd pysbd_adapter.Segmenter
-
-    @staticmethod
-    def _infer_segmenter_lang(text: str) -> str:
-        """Infer segmenter language for 'auto'/'unknown' from script characters."""
-        has_cjk = False
-        for ch in text:
-            code = ord(ch)
-            if 0x3040 <= code <= 0x30FF:  # Hiragana / Katakana
-                return "ja"
-            if 0xAC00 <= code <= 0xD7AF:  # Hangul
-                return "ko"
-            if (0x4E00 <= code <= 0x9FFF) or ch in "。！？、，；":
-                has_cjk = True
-        return "zh" if has_cjk else "en"
+    _segmenter_cache = _TEXT_SEGMENTER_CACHE
+    _infer_segmenter_lang = staticmethod(_infer_segmenter_lang)
+    _normalize_yasbd_lang = staticmethod(_normalize_yasbd_lang)
+    _is_short_utterance = staticmethod(_is_short_utterance)
+    _is_noise_text = staticmethod(_is_noise_text)
 
     @staticmethod
     def _get_segmenter(lang: str, text: str = ""):
-        from yasbd import get_supported_langs, pysbd_adapter
-
-        norm = (lang or "").strip().lower().replace("_", "-")
-        if norm in ("yue", "zh") or norm.startswith("zh-"):
-            resolved = "zh"
-        elif norm in ("", "auto", "unknown"):
-            resolved = LiveTranslateApp._infer_segmenter_lang(text) if text else "en"
-        else:
-            resolved = norm
-
-        seg_lang = resolved if resolved in get_supported_langs() else "en"
-        if seg_lang not in LiveTranslateApp._segmenter_cache:
-            LiveTranslateApp._segmenter_cache[seg_lang] = pysbd_adapter.Segmenter(
-                language=seg_lang, clean=False
-            )
-        return LiveTranslateApp._segmenter_cache[seg_lang]
+        return _get_segmenter(lang, text, cache=LiveTranslateApp._segmenter_cache)
 
     def _split_sentences(self, text: str, lang: str = "en") -> list[str]:
         """Split text into sentences using yasbd, with comma fallback for long text."""
-        seg = self._get_segmenter(lang, text)
-        parts = [p for p in seg.segment(text) if p.strip()]
-        if len(parts) > 1:
-            return parts
-
-        # Comma fallback for long unsplit text — split at last balanced comma
-        # CJK 「、」「，」at 25 chars; all commas at 60 chars (long sentence, reduce latency)
-        min_len = 25 if any(c in "、，" for c in text) else 60
-        if len(text) > min_len:
-            for i in range(len(text) - 8, 5, -1):
-                if text[i] in ",，;；、":
-                    before = text[: i + 1].strip()
-                    after = text[i + 1 :].strip()
-                    if before and after and len(before) > 15 and len(after) > 3:
-                        return [before, after]
-
-        return parts
-
-    @staticmethod
-    def _is_short_utterance(text: str) -> bool:
-        """Check if text is a short filler/fragment worth merging with the next sentence.
-        Uses a tighter threshold for CJK (<=2 CJK chars) since 3-4 CJK chars are
-        often complete sentences (e.g. '真的假的？', 'すごい！')."""
-        cjk = sum(
-            1
-            for c in text
-            if (0x4E00 <= ord(c) <= 0x9FFF)
-            or (0x3040 <= ord(c) <= 0x30FF)
-            or (0xAC00 <= ord(c) <= 0xD7AF)
-        )
-        if cjk > 0:
-            return cjk <= 2
-        alnum = sum(1 for c in text if c.isalnum())
-        return alnum <= 8
+        return _split_sentences(text, lang, cache=self._segmenter_cache)
 
     def _strip_committed_overlap(self, text: str) -> str:
         """Remove text that overlaps with previously committed content."""
-        if not self._interim_committed_tail:
-            return text
-        tail = self._interim_committed_tail.lower().rstrip()
-        text_lower = text.lower()
-        # Check if text starts with a suffix of the committed tail
-        max_check = min(len(tail), len(text_lower))
-        for overlap_len in range(max_check, 2, -1):
-            if text_lower[:overlap_len] == tail[-overlap_len:]:
-                stripped = text[overlap_len:].strip()
-                if stripped:
-                    log.debug(
-                        f"Stripped echo overlap ({overlap_len} chars): '{text[:overlap_len]}...'"
-                    )
-                    return stripped
-                return ""
-        return text
+        return _strip_committed_overlap(text, self._interim_committed_tail)
 
     def _do_interim_asr(self) -> bool:
         """Run ASR on current VAD buffer, output complete sentences, trim consumed audio.
@@ -2032,7 +2278,7 @@ class LiveTranslateApp(QObject):
             return False
 
         full_text = result["text"].strip()
-        if not full_text or not any(c.isalnum() for c in full_text):
+        if _is_noise_text(full_text):
             return False
 
         # Strip echo from previous commit's overlap
@@ -2151,7 +2397,7 @@ class LiveTranslateApp(QObject):
     def _process_segment_text(self, text: str, source_lang: str, asr_ms: float = 0):
         """Output a text result (from interim or final) — similar to _process_segment but skips ASR."""
         original_text = text.strip()
-        if not original_text or not any(c.isalnum() for c in original_text):
+        if _is_noise_text(original_text):
             return
         self._emit_recognized_text(original_text, source_lang, asr_ms, interim=True)
 
@@ -2196,14 +2442,9 @@ class LiveTranslateApp(QObject):
             original_text = f"{self._interim_pending}{sep}{original_text}".strip()
             self._interim_pending = ""
 
-        if not original_text or not any(c.isalnum() for c in original_text):
-            return
-
-        # Apply noise filter like _process_segment
-        alnum_chars = sum(1 for c in original_text if c.isalnum())
-        if seg_len >= 2.0 and alnum_chars <= 3:
+        if _is_noise_text(original_text, seg_len):
             log.debug(
-                f"Noise filter: {seg_len:.1f}s segment produced only '{original_text}', skipping"
+                f"Noise filter: {seg_len:.1f}s segment produced '{original_text}', skipping"
             )
             return
 
@@ -2379,6 +2620,24 @@ def main():
             f"Config loaded: ASR={_asr_eng}/{_funasr_model}, "
             f"Translator={_model_info}"
         )
+    elif _asr_eng == "openai-asr":
+        _oai_model = (saved or {}).get(
+            "openai_asr_model",
+            config["asr"].get("openai_asr_model", "whisper-large-v3-turbo"),
+        )
+        log.info(
+            f"Config loaded: ASR={_asr_eng}/{_oai_model}, "
+            f"Translator={_model_info}"
+        )
+    elif _asr_eng == "nemotron":
+        _nemo_rt = (saved or {}).get(
+            "nemotron_runtime",
+            config["asr"].get("nemotron_runtime", "auto"),
+        )
+        log.info(
+            f"Config loaded: ASR={_asr_eng}/{_nemo_rt}, "
+            f"Translator={_model_info}"
+        )
     else:
         log.info(f"Config loaded: ASR={_asr_eng}, Translator={_model_info}")
 
@@ -2440,15 +2699,43 @@ def main():
         saved = saved or {}
         current_engine = saved.get("asr_engine", config["asr"].get("asr_engine", "funasr"))
         saved_hub = saved.get("hub", default_hub)
-        missing = get_missing_models(
-            current_engine,
-            (
-                saved.get("funasr_model", config["asr"].get("funasr_model"))
-                if current_engine == "funasr"
-                else saved.get("whisper_model_size", config["asr"]["model_size"])
-            ),
-            saved_hub,
-        )
+        if current_engine in ("openai-asr", "remote", "remote-whisper"):
+            missing = [
+                m
+                for m in get_missing_models(current_engine, "", saved_hub)
+                if m["type"] == "silero-vad"
+            ]
+        else:
+            missing = get_missing_models(
+                current_engine,
+                (
+                    saved.get("funasr_model", config["asr"].get("funasr_model"))
+                    if current_engine == "funasr"
+                    else saved.get(
+                        "nemotron_runtime",
+                        config["asr"].get("nemotron_runtime", "auto"),
+                    )
+                    if current_engine == "nemotron"
+                    else saved.get("whisper_model_size", config["asr"]["model_size"])
+                ),
+                saved_hub,
+            )
+            if current_engine == "nemotron" and _should_skip_nemotron_download(
+                saved.get(
+                    "nemotron_runtime",
+                    config["asr"].get("nemotron_runtime", "auto"),
+                ),
+                saved.get(
+                    "nemotron_server_url",
+                    config["asr"].get(
+                        "nemotron_server_url", "http://127.0.0.1:8080/v1"
+                    ),
+                ),
+                saved.get("download_proxy", "system"),
+            ):
+                missing = [
+                    m for m in missing if not m["type"].startswith("nemotron")
+                ]
         if missing:
             log.info(f"Missing models: {[m['name'] for m in missing]}")
             dlg = ModelDownloadDialog(
@@ -2971,6 +3258,12 @@ def main():
         try:
             live_trans.stop()
         finally:
+            try:
+                from dialogs import shutdown_connection_test_threads
+
+                shutdown_connection_test_threads(timeout_ms=500)
+            except Exception:
+                pass
             try:
                 logging.getLogger().removeHandler(log_handler)
             except Exception:

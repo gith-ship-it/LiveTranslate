@@ -1,5 +1,16 @@
 # 更新日志
 
+## v2026.12.13
+- 新增 **NVIDIA Nemotron 3.5 ASR Streaming 0.6B** 语音识别引擎 (`nvidia/nemotron-3.5-asr-streaming-0.6b`): 支持 80/160/320/560/1120 ms 流式分块延迟配置 (默认 560 ms), 适配 `nemo-speech` (GGUF Q8_0)、`transformers>=5.13.0` 与 `sherpa-onnx` (INT8) 三种运行后端, 纳入子进程隔离与缓存管理
+- 新增 **直连 OpenAI 兼容 ASR API** (`/v1/audio/transcriptions`): 内置 OpenAI、Groq (`whisper-large-v3-turbo`)、硅基流动 (`SenseVoiceSmall`)、本地 `NeMo-Speech.cpp`、本地 `whisper.cpp` / `speaches` 与自定义预设, 支持连接测试、静音 RMS 门控、`no_speech_prob` 幻觉过滤, 以及 `verbose_json` 失败自动降级 `json` (兼容 `gpt-4o-transcribe` / `gpt-4o-mini-transcribe`)
+- `faster-whisper` 原生新增 `large-v3-turbo` 模型选项 (`mobiuslabsgmbh/faster-whisper-large-v3-turbo`), 与 `Fun-ASR-MLT-Nano-2512` 等引擎在 8GB 显存显卡上运行更从容
+- 翻译模型编辑对话框新增 **直连 OpenAI 格式服务商预设** (OpenAI、Gemini、DeepSeek、Groq、OpenRouter、xAI、百炼 Qwen、硅基流动、火山方舟、智谱 GLM、LM Studio、Ollama) 与 **测试连接 / 获取模型列表** 按钮; 本地免密钥端点允许 `api_key` 留空, 清理配置与源码中的硬编码密钥
+- 全面支持 **繁体中文 (`zh-TW` / 繁體中文)** 与台湾 Windows 11 默认体验: `zh-TW` 独立于简体中文 (`zh`) 列为一级目标语言, 中文语音可直接翻译为繁体中文; 台湾/香港/澳门系统默认使用 HuggingFace 下载源、`zh-TW` 目标语言与 `Microsoft JhengHei` 字体; `yasbd-lib` 新增全角中文逗号切分与按文字体系区分短句缓冲
+- 完善 **Windows 11 + RTX 5060 Ti 8GB (Blackwell `sm_120`, CUDA 12.8 `cu128`)** 安装与更新流程: `install.ps1` 与便携版 `build_release.ps1` 支持多卡 `nvidia-smi` 与 `InvariantCulture` 算力解析, 自动安装并校验 `cu128` 版 PyTorch; `requirements.txt` 补齐 `httpx[socks]` 代理依赖; `update.bat` 新增 `.venv\.livetranslate-ready` 完整标记与 `pip check` 校验
+- 修复直播/长时运行稳定性问题: 音频捕获增加有界麦克风缓冲、削波保护与设备热切换清理; VAD 增加 segment epoch 校验与静音门控状态重置; `ASRClient` 修复关闭/终止时的锁死锁与管道异常处理; worker 子进程注册 Windows CUDA DLL 路径并修正 CPU `compute_type` 映射; 修复 `asr_server.py` `cuda:N` 解析、远程 ASR 错误透传与客户端回收、`Fun-ASR-Nano` `attention_mask`/`llm_dtype` 保留与 ISO-639 提示词映射
+- 修复翻译客户端、缓存检测与转录持久化细节: 线程安全统计每次调用的 token 用量、切换目标语言清空历史、`no_system_role` 多轮角色交替、收窄 `stream_options` 降级条件至 400/422、默认 `max_retries=0`、非流式 `translate_iter` 捕获 `RepetitionError`; 严格校验 ModelScope/HF 缓存完整性并去重 ModelScope 1.38+ 目录大小; 禁用转录持久化时及时关闭文件句柄
+- 工程重构与自动化 CI: 将分句、语种归一化、回声重叠去重与噪声过滤从 `main.py` 抽离至 `text_segmentation.py`; 新增 GitHub Actions CI (`.github/workflows/ci.yml`, 运行 `ruff` 与 `pytest`), 并将 `.github/workflows/release.yml` 便携版发布挂钩测试门禁与自动生成 Release Notes
+
 ## 2026-08-17
 - 增量 ASR 的分句库从 PySBD 切换到 yasbd-lib (#37): API 兼容无行为变化, 新增韩语等 17 种语言的原生分句规则 (此前韩语回退英语规则), 长文本分割速度大幅提升
 - 修复 DeepSeek 默认开启思考模式导致翻译返回空、界面显示原文的问题 (#38): DeepSeek 需要 thinking.type=disabled 才能关闭思考, 此前发送的 enable_thinking=false 是 Qwen 风格参数对其无效; 模型编辑对话框新增「禁用思考」风格选择 (自动识别 / DeepSeek·火山方舟·GLM / Qwen·百炼·硅基流动 / vLLM·SGLang 自部署 / OpenAI·Grok reasoning_effort / 不发送), 自动识别对 OpenAI 等会拒绝未知参数的官方端点不再乱发参数; 思考耗尽 token 返回空时输出诊断日志

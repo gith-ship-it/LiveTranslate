@@ -199,6 +199,22 @@ def _load_engine(config: dict):
             api_key=config.get("nemotron_api_key", ""),
             proxy=config.get("proxy", "none"),
         )
+    elif engine_type == "qwen3-asr":
+        if parsed_device == "cuda":
+            _register_windows_cuda_dll_dirs()
+        from asr_qwen3 import QWEN3_DEFAULT_SERVER_URL, Qwen3ASREngine
+
+        engine = Qwen3ASREngine(
+            model_size=config.get("qwen3_model") or config.get("model_size") or "0.6b",
+            model_path=config.get("model_path"),
+            device=worker_device,
+            language=language,
+            runtime=config.get("qwen3_runtime") or "auto",
+            hub=hub,
+            server_url=config.get("qwen3_server_url") or QWEN3_DEFAULT_SERVER_URL,
+            api_key=config.get("qwen3_api_key", ""),
+            proxy=config.get("proxy", "none"),
+        )
     else:
         _register_windows_cuda_dll_dirs()
         from asr_engine import ASREngine

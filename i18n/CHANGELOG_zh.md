@@ -1,5 +1,11 @@
 # 更新日志
 
+## v2026.12.13.1
+- 新增 **Qwen3-ASR (0.6B / 1.7B)** 多后端语音识别引擎 (`asr_qwen3.py`): 零新增 `requirements.txt` 依赖, 支持 30 种语言与 22 种中文方言 (含台湾国语、粤语), 具备抗背景音乐与中英混说能力, 并对短于 0.5 秒的语音自动尾部补零
+- 支持三种运行后端 (`auto` 自动优先回退): 1) 固定版 `llama-server` Vulkan `b11985` + GGUF Q8_0 (0.6B 约 1.8GB / 1.7B 约 3.2GB 显存, 推荐 Win11 RTX 5060 Ti 8GB; 下载至 `models/llama-cpp/` 时执行 SHA-256 校验与 zip-slip 路径穿越防护; 通过 `POST /v1/chat/completions` `input_audio` 规避 llama.cpp `/v1/audio/transcriptions` 提示词回显问题 #33075, 同时兼容外部服务接入与 llama.cpp PR #32571 的 `reasoning_content` 语种解析); 2) 原生 `transformers>=5.13.0` `-hf` 权重 (`Qwen/Qwen3-ASR-0.6B-hf` 与 `Qwen/Qwen3-ASR-1.7B-hf`, 支持 HuggingFace 与 ModelScope 双源下载及 SDPA `bf16`/`fp16` 推理); 3) 可选 `sherpa-onnx` CPU 回退 (`OfflineRecognizer.from_qwen3_asr`)
+- 抽离共享子进程生命周期模块 `asr_process_utils.py`, 统一 `asr_qwen3.py` 与 `asr_nemotron.py` 的本地服务管理: 随机回环端口分配、回环地址直连绕过代理、健康检查探测、Win32 Job Object 随主进程销毁保护与 Linux `PR_SET_PDEATHSIG` 清理
+- 控制面板与 `model_manager.py` 集成 Qwen3-ASR 完整配置与缓存管理: 支持切换 0.6B/1.7B 规格、选择推理后端、一键下载 GGUF + 运行时或 HF/MS 权重、配置外部服务地址与可选 API Key (自动从设置日志脱敏), 以及统一的缓存状态显示与删除清理
+
 ## v2026.12.13
 - 新增 **NVIDIA Nemotron 3.5 ASR Streaming 0.6B** 语音识别引擎 (`nvidia/nemotron-3.5-asr-streaming-0.6b`): 支持 80/160/320/560/1120 ms 流式分块延迟配置 (默认 560 ms), 适配 `nemo-speech` (GGUF Q8_0)、`transformers>=5.13.0` 与 `sherpa-onnx` (INT8) 三种运行后端, 纳入子进程隔离与缓存管理
 - 新增 **直连 OpenAI 兼容 ASR API** (`/v1/audio/transcriptions`): 内置 OpenAI、Groq (`whisper-large-v3-turbo`)、硅基流动 (`SenseVoiceSmall`)、本地 `NeMo-Speech.cpp`、本地 `whisper.cpp` / `speaches` 与自定义预设, 支持连接测试、静音 RMS 门控、`no_speech_prob` 幻觉过滤, 以及 `verbose_json` 失败自动降级 `json` (兼容 `gpt-4o-transcribe` / `gpt-4o-mini-transcribe`)

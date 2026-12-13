@@ -26,6 +26,7 @@ Windows 实时音频翻译工具。捕获系统音频（WASAPI loopback）与可
   - `faster-whisper`（支持 `tiny`、`base`、`small`、`medium`、`large-v3` 与 `large-v3-turbo`）
   - `Anime-Whisper`（`litagin/anime-whisper`，日语动画与 Galgame 专用）
   - `NVIDIA Nemotron 3.5 ASR Streaming 0.6B`（支持 `nemo-speech` GGUF、`transformers` 与 `sherpa-onnx` 多后端）
+  - `Qwen3-ASR`（`0.6B` / `1.7B`，支持 30 种语言与 22 种中文方言，含台湾国语与粤语，抗背景音乐与中英混说；支持固定版 `llama-server` GGUF Q8_0 Vulkan `b11985`、原生 `transformers>=5.13.0` `-hf` 权重或可选 `sherpa-onnx`）
   - 直连 OpenAI 兼容 ASR API（`/v1/audio/transcriptions`，内置 OpenAI、Groq、SiliconFlow、本地 `NeMo-Speech.cpp`、`whisper.cpp` / `speaches` 及自定义端点预设）
   - 远程 Whisper（通过 HTTP 转发至 `asr_server.py`，见 [REMOTE_ASR.md](REMOTE_ASR.md)）
 - **原生繁体中文（`zh-TW` / 繁體中文）支持**：`zh-TW` 作为一级目标语言独立于简体中文（`zh`），中文语音可直接翻译为繁体中文；台湾、香港、澳门 Windows 11 系统默认使用 HuggingFace 下载源、`zh-TW` 目标语言与 `Microsoft JhengHei` 字体。
@@ -58,13 +59,14 @@ Windows 实时音频翻译工具。捕获系统音频（WASAPI loopback）与可
 | `Fun-ASR-MLT-Nano-2512` | 日语及多语种识别（推荐） | FunASR + Qwen3-0.6B（`bf16`/`fp16`） | 约 2.5–3.5 GB |
 | `SenseVoiceSmall` | 本地最低延迟，中英日韩 | FunASR 本地 GPU/CPU | 约 1 GB |
 | `NVIDIA Nemotron 3.5 ASR Streaming 0.6B` | 流式低延迟多语种识别（80–1120 ms 分块） | `nemo-speech`（GGUF Q8_0）、`transformers>=5.13.0` 或 `sherpa-onnx`（INT8） | 约 1–2 GB |
+| `Qwen3-ASR`（`0.6B` / `1.7B`） | 30 种语言 + 22 种中文方言（台湾国语、粤语）、抗 BGM 与中英混说 | `llama-server`（GGUF Q8_0 Vulkan `b11985`）、`transformers>=5.13.0`（`-hf`）或 `sherpa-onnx` | 约 1.8 GB（`0.6B`）/ 约 3.2 GB（`1.7B`） |
 | `faster-whisper`（`large-v3-turbo` / `medium`） | 通用多语种识别 | CTranslate2（`int8_float16` 或 `float16`） | `int8_float16` 约 2–3 GB，`float16` 约 3–4 GB |
 | `Anime-Whisper` | 日语动画与 Galgame | HuggingFace Transformers | 约 3 GB |
 | 直连 OpenAI 兼容 ASR API | 云端或本地 `/v1/audio/transcriptions` | OpenAI、Groq、硅基流动、本地 `NeMo-Speech.cpp` / `whisper.cpp` | LiveTranslate 本地 0 GB 显存 |
 | 远程 Whisper | 将识别卸载到另一台 GPU 主机 | HTTP 连接 `asr_server.py` | 本地 0 GB 显存 |
 
 **RTX 5060 Ti 8GB 显存建议**：
-- 同时运行游戏、高清视频解码或 OBS 录屏时，优先选择 `Fun-ASR-MLT-Nano-2512`、`SenseVoiceSmall`、`Nemotron 3.5 ASR`，或 `faster-whisper`（`large-v3-turbo` / `medium`）并设置计算类型为 `int8_float16`。
+- 同时运行游戏、高清视频解码或 OBS 录屏时，优先选择 `Fun-ASR-MLT-Nano-2512`、`SenseVoiceSmall`、`Nemotron 3.5 ASR`、`Qwen3-ASR`（通过固定版 Vulkan `llama-server` `b11985` 运行 GGUF Q8_0，`0.6B` 约 1.8 GB / `1.7B` 约 3.2 GB，无需额外 Python 依赖），或 `faster-whisper`（`large-v3-turbo` / `medium`）并设置计算类型为 `int8_float16`。
 - 8GB 显存下不建议与本地 GPU ASR 同时在本机加载大尺寸本地 LLM，可搭配云端翻译 API，或将 ASR 切换为直连 OpenAI 兼容 ASR API（如 Groq `whisper-large-v3-turbo` 或硅基流动 `SenseVoiceSmall`）。
 
 ## 快速开始
@@ -150,13 +152,15 @@ main.py                  主入口、管线编排与 Qt 界面绑定
 ├── text_segmentation.py yasbd-lib 分句、回声去重与噪声过滤
 ├── asr_client.py        主进程 ASR 子进程管理器（Pipe IPC 与超时控制）
 ├── asr_worker.py        ASR 子进程宿主（CUDA / ONNX 隔离）
-├── asr_audio_utils.py   PCM16 WAV 编码、RMS 门控与 Nemotron 语种标签工具
+├── asr_audio_utils.py   PCM16 WAV 编码、RMS 门控与 Nemotron / Qwen3-ASR 语种标签工具
+├── asr_process_utils.py 共享本地服务子进程生命周期（随机端口、健康探测、Win32 Job Object）
 ├── asr_engine.py        faster-whisper 后端（含 large-v3-turbo）
 ├── asr_funasr.py        统一 FunASR 模型选择后端
 ├── asr_sensevoice.py    SenseVoiceSmall 后端
 ├── asr_funasr_nano.py   Fun-ASR-Nano / Fun-ASR-MLT-Nano 后端
 ├── asr_anime_whisper.py Anime-Whisper 后端（日语动画/Galgame）
 ├── asr_nemotron.py      NVIDIA Nemotron 3.5 ASR Streaming 0.6B 多后端适配
+├── asr_qwen3.py         Qwen3-ASR (0.6B / 1.7B) 多后端适配（llama-server / transformers / sherpa-onnx）
 ├── asr_openai.py        直连 OpenAI 兼容 ASR 客户端与预设
 ├── asr_remote.py        远程 Whisper 客户端（-> asr_server.py，见 REMOTE_ASR.md）
 ├── translator.py        OpenAI 兼容翻译客户端、服务商预设、连接测试与流式输出
@@ -176,6 +180,8 @@ main.py                  主入口、管线编排与 Qt 界面绑定
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — 基于 CTranslate2 的 Whisper 推理
 - [FunASR](https://github.com/modelscope/FunASR) — SenseVoice、Fun-ASR-Nano 与 Fun-ASR-MLT-Nano
 - [NVIDIA Nemotron 3.5 ASR Streaming](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) — 流式多语种 RNNT 语音识别
+- [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf) — 多语种与中文方言语音识别模型（0.6B / 1.7B）
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) — 本地 Vulkan GGUF 推理运行时（`llama-server`）
 - [Anime-Whisper](https://huggingface.co/litagin/anime-whisper) — 日语动画/Galgame 专用 ASR
 - [Silero VAD](https://github.com/snakers4/silero-vad) — 语音活动检测
 

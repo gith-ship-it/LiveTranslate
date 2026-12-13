@@ -9,7 +9,7 @@ audio:
   chunk_duration: 0.032
 
 asr:
-  # ASR engine: funasr, whisper, anime-whisper, nemotron, openai-asr, remote
+  # ASR engine: funasr, whisper, anime-whisper, nemotron, qwen3-asr, openai-asr, remote
   asr_engine: "funasr"
   # Whisper model size: tiny, base, small, medium, large-v3, large-v3-turbo
   model_size: "medium"
@@ -40,6 +40,15 @@ asr:
   nemotron_server_url: "http://127.0.0.1:8080/v1"
   # Optional API key for NeMo-Speech server (leave empty for local server)
   nemotron_api_key: ""
+  # Qwen3-ASR (0.6B / 1.7B) settings
+  # Model size: 0.6b, 1.7b
+  qwen3_model: "0.6b"
+  # Runtime: auto, llama-server, transformers, sherpa-onnx
+  qwen3_runtime: "auto"
+  # Local or remote llama-server / OpenAI-compatible server URL
+  qwen3_server_url: "http://127.0.0.1:8081/v1"
+  # Optional API key for external Qwen3-ASR server (leave empty for local server)
+  qwen3_api_key: ""
   # Direct OpenAI-format ASR API (/v1/audio/transcriptions) settings
   # Preset: openai, groq, siliconflow, nemo-speech, local-whisper, custom
   openai_asr_preset: "groq"

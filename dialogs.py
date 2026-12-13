@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+import model_manager
 from model_manager import download_asr, download_nemotron, download_silero
 from translator import OPENAI_LLM_PRESETS, test_openai_chat_connection
 import i18n
@@ -804,7 +805,35 @@ class ModelDownloadDialog(QDialog):
         self._poll_timer.timeout.connect(self._check_done)
         self._poll_timer.start()
 
+    def _make_download_progress_cb(self):
+        state = {"last_msg": None, "last_bucket": -1}
+
+        def _cb(message: str, fraction: float | None = None):
+            if not message:
+                return
+            if fraction is not None:
+                pct = max(0, min(100, int(round(fraction * 100))))
+                bucket = pct // 10
+                if message == state["last_msg"] and bucket == state["last_bucket"]:
+                    return
+                state["last_msg"] = message
+                state["last_bucket"] = bucket
+                line = f"{message} ({pct}%)"
+            else:
+                if message == state["last_msg"]:
+                    return
+                state["last_msg"] = message
+                state["last_bucket"] = -1
+                line = message
+            try:
+                self._log_signal.emit(line)
+            except (RuntimeError, AttributeError):
+                pass
+
+        return _cb
+
     def _download_worker(self):
+        progress_cb = self._make_download_progress_cb()
         try:
             for m in self._missing:
                 if m["type"] == "silero-vad":
@@ -841,6 +870,47 @@ class ModelDownloadDialog(QDialog):
                 elif m["type"] in ("nemotron-hf", "nemotron-transformers"):
                     download_nemotron(
                         variant="transformers", hub=self._hub, proxy=self._proxy
+                    )
+                elif m["type"] == "qwen3-gguf":
+                    model_size = model_manager.normalize_qwen3_model_size(
+                        m.get("model_size")
+                    )
+                    model_manager.download_qwen3(
+                        model_size=model_size,
+                        variant="gguf",
+                        hub=self._hub,
+                        proxy=self._proxy,
+                        progress_cb=progress_cb,
+                    )
+                elif m["type"] in ("qwen3-hf", "qwen3-transformers"):
+                    model_size = model_manager.normalize_qwen3_model_size(
+                        m.get("model_size")
+                    )
+                    model_manager.download_qwen3(
+                        model_size=model_size,
+                        variant="transformers",
+                        hub=self._hub,
+                        proxy=self._proxy,
+                        progress_cb=progress_cb,
+                    )
+                elif m["type"] == "qwen3-asr" or m["type"].startswith("qwen3-asr-"):
+                    raw_type = m["type"]
+                    default_size = "1.7b" if "1.7b" in raw_type.lower() else "0.6b"
+                    model_size = model_manager.normalize_qwen3_model_size(
+                        m.get("model_size") or default_size
+                    )
+                    if m.get("variant"):
+                        variant = m["variant"]
+                    elif raw_type.lower().endswith(("-hf", "-transformers")):
+                        variant = "transformers"
+                    else:
+                        variant = "gguf"
+                    model_manager.download_qwen3(
+                        model_size=model_size,
+                        variant=variant,
+                        hub=self._hub,
+                        proxy=self._proxy,
+                        progress_cb=progress_cb,
                     )
         except Exception as e:
             self._error = str(e)

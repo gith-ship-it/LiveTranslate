@@ -19,6 +19,7 @@ from datetime import datetime
 
 from model_manager import (
     DEFAULT_FUNASR_MODEL,
+    DEFAULT_QWEN3_MODEL,
     apply_cache_env,
     funasr_display_name,
     funasr_supports_padding,
@@ -30,6 +31,8 @@ from model_manager import (
     migrate_funasr_settings,
     normalize_asr_engine_selection,
     normalize_funasr_model_key,
+    normalize_qwen3_model_size,
+    qwen3_display_name,
     resolve_custom_whisper_model,
 )
 
@@ -111,6 +114,10 @@ _ASR_RELOAD_KEYS = (
     "nemotron_chunk_ms",
     "nemotron_server_url",
     "nemotron_api_key",
+    "qwen3_model",
+    "qwen3_runtime",
+    "qwen3_server_url",
+    "qwen3_api_key",
     "openai_asr_preset",
     "openai_asr_api_base",
     "openai_asr_api_key",
@@ -118,6 +125,31 @@ _ASR_RELOAD_KEYS = (
     "openai_asr_proxy",
     "openai_asr_prompt",
 )
+
+_REDACTED_SETTINGS_KEYS = frozenset(
+    {
+        "api_key",
+        "nemotron_api_key",
+        "qwen3_api_key",
+        "openai_asr_api_key",
+    }
+)
+
+
+def _redact_settings_for_log(settings: dict) -> dict:
+    """Return a copy of settings with API key fields redacted for safe logging."""
+    redacted = {}
+    for key, value in settings.items():
+        if key in _REDACTED_SETTINGS_KEYS:
+            redacted[key] = "***" if value else ""
+        elif key == "models" and isinstance(value, list):
+            redacted[key] = [
+                _redact_settings_for_log(m) if isinstance(m, dict) else m
+                for m in value
+            ]
+        else:
+            redacted[key] = value
+    return redacted
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -160,6 +192,50 @@ def _should_skip_nemotron_download(
         return False
     if rt == "auto":
         return _is_nemotron_server_reachable(server_url, proxy=proxy)
+    return False
+
+
+def _is_qwen3_server_reachable(server_url: str, proxy: str = "none") -> bool:
+    """Return True if a running Qwen3-ASR / llama-server responds on /health or /ready."""
+    if not server_url or not str(server_url).strip():
+        return False
+    try:
+        from asr_process_utils import is_loopback_url, probe_server_health
+
+        if is_loopback_url(server_url):
+            return probe_server_health(
+                server_url,
+                proxy="none",
+                timeout=0.5,
+                paths=("/health", "/ready"),
+            )
+        return probe_server_health(
+            server_url,
+            proxy=proxy,
+            timeout=1.5,
+            paths=("/health", "/ready"),
+        )
+    except Exception:
+        pass
+    return False
+
+
+def _should_skip_qwen3_download(
+    runtime: str, server_url: str, proxy: str = "none"
+) -> bool:
+    """Return True when Qwen3-ASR should connect directly without forcing a local download."""
+    rt = (runtime or "auto").strip().lower()
+    if rt == "sherpa-onnx":
+        return True
+    if rt == "llama-server":
+        from asr_process_utils import is_loopback_url
+
+        url = (server_url or "").strip()
+        if url and not is_loopback_url(url):
+            return True
+        return _is_qwen3_server_reachable(url, proxy=proxy)
+    if rt == "auto":
+        return _is_qwen3_server_reachable(server_url, proxy=proxy)
     return False
 
 
@@ -774,6 +850,10 @@ class LiveTranslateApp(QObject):
             rt = cfg.get("nemotron_runtime") or "auto"
             dev = cfg.get("device") or "cuda"
             return f"{dev} / {rt}"
+        if engine_type == "qwen3-asr":
+            rt = cfg.get("qwen3_runtime") or "auto"
+            dev = cfg.get("device") or "cuda"
+            return f"{dev} / {rt}"
         return cfg.get("device") or ""
 
     @staticmethod
@@ -817,6 +897,17 @@ class LiveTranslateApp(QObject):
                 config.get("nemotron_server_url"),
                 config.get("nemotron_api_key"),
                 config.get("device"),
+                config.get("proxy"),
+            )
+        if engine_type == "qwen3-asr":
+            return (
+                engine_type,
+                config.get("qwen3_model"),
+                config.get("qwen3_runtime"),
+                config.get("qwen3_server_url"),
+                config.get("qwen3_api_key"),
+                config.get("device"),
+                config.get("hub"),
                 config.get("proxy"),
             )
         return (
@@ -935,6 +1026,38 @@ class LiveTranslateApp(QObject):
             or ""
         )
 
+        qwen3_model = normalize_qwen3_model_size(
+            settings.get(
+                "qwen3_model",
+                asr_cfg.get("qwen3_model", DEFAULT_QWEN3_MODEL),
+            )
+        )
+        qwen3_runtime = (
+            settings.get(
+                "qwen3_runtime",
+                asr_cfg.get("qwen3_runtime", "auto"),
+            )
+            or "auto"
+        ).strip().lower()
+        if qwen3_runtime not in ("auto", "llama-server", "transformers", "sherpa-onnx"):
+            qwen3_runtime = "auto"
+        qwen3_server_url = (
+            settings.get(
+                "qwen3_server_url",
+                asr_cfg.get("qwen3_server_url", "http://127.0.0.1:8081/v1"),
+            )
+            or "http://127.0.0.1:8081/v1"
+        ).strip()
+        qwen3_api_key = (
+            settings.get(
+                "qwen3_api_key",
+                asr_cfg.get("qwen3_api_key", ""),
+            )
+            or ""
+        )
+        if norm_engine == "qwen3-asr":
+            cache_model_key = (qwen3_model, qwen3_runtime)
+
         openai_asr_preset = (
             settings.get(
                 "openai_asr_preset",
@@ -989,6 +1112,8 @@ class LiveTranslateApp(QObject):
             display_name = f"Whisper {display_model}"
         elif norm_engine == "funasr":
             display_name = funasr_display_name(funasr_model)
+        elif norm_engine == "qwen3-asr":
+            display_name = qwen3_display_name(qwen3_model)
         elif norm_engine == "openai-asr":
             display_name = (
                 f"OpenAI API ({openai_asr_model})"
@@ -1028,6 +1153,10 @@ class LiveTranslateApp(QObject):
             "nemotron_chunk_ms": nemotron_chunk_ms,
             "nemotron_server_url": nemotron_server_url,
             "nemotron_api_key": nemotron_api_key,
+            "qwen3_model": qwen3_model,
+            "qwen3_runtime": qwen3_runtime,
+            "qwen3_server_url": qwen3_server_url,
+            "qwen3_api_key": qwen3_api_key,
             "openai_asr_preset": openai_asr_preset,
             "openai_asr_api_base": openai_asr_api_base,
             "openai_asr_api_key": openai_asr_api_key,
@@ -1067,6 +1196,7 @@ class LiveTranslateApp(QObject):
                 self._asr_ready = False
 
         log.info(f"Switching ASR worker: {self._asr_type} -> {engine_type}")
+        log.debug(f"ASR worker config: {_redact_settings_for_log(worker_config)}")
         # Reset interim state for the engine boundary. The active worker is
         # stopped before the target worker starts loading.
         self._reset_interim_state()
@@ -1082,6 +1212,12 @@ class LiveTranslateApp(QObject):
         if engine_type == "nemotron" and _should_skip_nemotron_download(
             worker_config["nemotron_runtime"],
             worker_config["nemotron_server_url"],
+            download_proxy,
+        ):
+            needs_local_download_check = False
+        if engine_type == "qwen3-asr" and _should_skip_qwen3_download(
+            worker_config["qwen3_runtime"],
+            worker_config["qwen3_server_url"],
             download_proxy,
         ):
             needs_local_download_check = False
@@ -2638,6 +2774,24 @@ def main():
             f"Config loaded: ASR={_asr_eng}/{_nemo_rt}, "
             f"Translator={_model_info}"
         )
+    elif _asr_eng == "qwen3-asr":
+        _qwen3_model = normalize_qwen3_model_size(
+            (saved or {}).get(
+                "qwen3_model",
+                config["asr"].get("qwen3_model", DEFAULT_QWEN3_MODEL),
+            )
+        )
+        _qwen3_rt = (
+            (saved or {}).get(
+                "qwen3_runtime",
+                config["asr"].get("qwen3_runtime", "auto"),
+            )
+            or "auto"
+        ).strip()
+        log.info(
+            f"Config loaded: ASR={_asr_eng}/{_qwen3_model}/{_qwen3_rt}, "
+            f"Translator={_model_info}"
+        )
     else:
         log.info(f"Config loaded: ASR={_asr_eng}, Translator={_model_info}")
 
@@ -2706,6 +2860,26 @@ def main():
                 if m["type"] == "silero-vad"
             ]
         else:
+            _qwen3_model = normalize_qwen3_model_size(
+                saved.get(
+                    "qwen3_model",
+                    config["asr"].get("qwen3_model", DEFAULT_QWEN3_MODEL),
+                )
+            )
+            _qwen3_runtime = (
+                saved.get(
+                    "qwen3_runtime",
+                    config["asr"].get("qwen3_runtime", "auto"),
+                )
+                or "auto"
+            ).strip().lower()
+            if _qwen3_runtime not in (
+                "auto",
+                "llama-server",
+                "transformers",
+                "sherpa-onnx",
+            ):
+                _qwen3_runtime = "auto"
             missing = get_missing_models(
                 current_engine,
                 (
@@ -2716,6 +2890,8 @@ def main():
                         config["asr"].get("nemotron_runtime", "auto"),
                     )
                     if current_engine == "nemotron"
+                    else (_qwen3_model, _qwen3_runtime)
+                    if current_engine == "qwen3-asr"
                     else saved.get("whisper_model_size", config["asr"]["model_size"])
                 ),
                 saved_hub,
@@ -2735,6 +2911,19 @@ def main():
             ):
                 missing = [
                     m for m in missing if not m["type"].startswith("nemotron")
+                ]
+            if current_engine == "qwen3-asr" and _should_skip_qwen3_download(
+                _qwen3_runtime,
+                saved.get(
+                    "qwen3_server_url",
+                    config["asr"].get(
+                        "qwen3_server_url", "http://127.0.0.1:8081/v1"
+                    ),
+                ),
+                saved.get("download_proxy", "system"),
+            ):
+                missing = [
+                    m for m in missing if not m["type"].startswith("qwen3-asr")
                 ]
         if missing:
             log.info(f"Missing models: {[m['name'] for m in missing]}")

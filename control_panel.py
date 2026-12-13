@@ -32,6 +32,13 @@ from PyQt6.QtWidgets import (
 
 from asr_nemotron import NEMOTRON_CHUNK_MS_OPTIONS, NEMOTRON_RUNTIMES
 from asr_openai import OPENAI_ASR_PRESETS, test_openai_asr_connection
+from asr_qwen3 import (
+    DEFAULT_QWEN3_MODEL_SIZE,
+    QWEN3_DEFAULT_SERVER_URL,
+    QWEN3_MODEL_SIZES,
+    QWEN3_RUNTIMES,
+    normalize_qwen3_model_size,
+)
 from benchmark import run_benchmark
 from dialogs import (
     ConnectionTestThread,
@@ -51,12 +58,17 @@ from model_manager import (
     funasr_supports_padding,
     format_size,
     get_cache_entries,
+    get_llama_server_path,
     get_nemotron_gguf_path,
     get_nemotron_hf_dir,
     get_nemotron_sherpa_dir,
+    get_qwen3_gguf_paths,
+    get_qwen3_hf_dir,
+    get_qwen3_sherpa_dir,
     list_local_faster_whisper_models,
     migrate_funasr_settings,
     normalize_funasr_model_key,
+    qwen3_display_name,
     resolve_custom_whisper_model,
 )
 from i18n import (
@@ -86,6 +98,12 @@ _NEMOTRON_RUNTIME_LABELS = {
     "nemo-speech": "NeMo-Speech.cpp (GGUF)",
     "transformers": "Transformers (PyTorch)",
     "sherpa-onnx": "sherpa-onnx (INT8 ONNX)",
+}
+
+_QWEN3_RUNTIME_LABELS = {
+    "llama-server": "llama-server (Vulkan/CUDA GGUF)",
+    "transformers": "Transformers (PyTorch)",
+    "sherpa-onnx": "sherpa-onnx (ONNX)",
 }
 
 
@@ -146,6 +164,7 @@ class ControlPanel(QWidget):
         self._settings_lock = threading.RLock()
         self._before_cache_delete_cb = None
         self._nemotron_dl_dlg: ModelDownloadDialog | None = None
+        self._qwen3_dl_dlg: ModelDownloadDialog | None = None
         self._openai_asr_test_thread: ConnectionTestThread | None = None
         self._openai_asr_test_req_id = 0
         self.setWindowTitle(t("window_control_panel"))
@@ -240,6 +259,25 @@ class ControlPanel(QWidget):
             "nemotron_api_key",
             asr_cfg.get("nemotron_api_key", ""),
         )
+        self._current_settings["qwen3_model"] = normalize_qwen3_model_size(
+            self._current_settings.get(
+                "qwen3_model", asr_cfg.get("qwen3_model", DEFAULT_QWEN3_MODEL_SIZE)
+            )
+        )
+        self._current_settings.setdefault(
+            "qwen3_runtime",
+            asr_cfg.get("qwen3_runtime", "auto"),
+        )
+        if self._current_settings.get("qwen3_runtime") not in QWEN3_RUNTIMES:
+            self._current_settings["qwen3_runtime"] = "auto"
+        self._current_settings.setdefault(
+            "qwen3_server_url",
+            asr_cfg.get("qwen3_server_url", QWEN3_DEFAULT_SERVER_URL),
+        )
+        self._current_settings.setdefault(
+            "qwen3_api_key",
+            asr_cfg.get("qwen3_api_key", ""),
+        )
         self._current_settings.setdefault(
             "openai_asr_preset",
             asr_cfg.get("openai_asr_preset", "groq"),
@@ -326,6 +364,7 @@ class ControlPanel(QWidget):
             "Anime-Whisper (ja, anime/galgame)", "anime-whisper"
         )
         self._asr_engine.addItem(t("asr_engine_nemotron"), "nemotron")
+        self._asr_engine.addItem(t("asr_engine_qwen3"), "qwen3-asr")
         self._asr_engine.addItem(t("asr_engine_openai"), "openai-asr")
         self._asr_engine.addItem(
             "Remote Whisper (remote GPU server)", "remote-whisper"
@@ -579,6 +618,81 @@ class ControlPanel(QWidget):
         nemotron_layout.addWidget(self._nemotron_hint_label, 6, 0, 1, 2)
         layout.addWidget(self._nemotron_group)
 
+        # Qwen3-ASR (0.6B / 1.7B) settings — only visible when engine is qwen3-asr
+        self._qwen3_group = QGroupBox(t("qwen3_group"))
+        qwen3_layout = QGridLayout(self._qwen3_group)
+        qwen3_layout.setColumnStretch(0, 1)
+        qwen3_layout.setColumnMinimumWidth(1, 180)
+
+        self._qwen3_model_combo = QComboBox()
+        self._qwen3_model_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        qwen3_model_labels = {
+            "0.6b": t("qwen3_model_06b"),
+            "1.7b": t("qwen3_model_17b"),
+        }
+        for size_key in QWEN3_MODEL_SIZES:
+            self._qwen3_model_combo.addItem(
+                qwen3_model_labels.get(size_key, size_key), size_key
+            )
+        self._qwen3_model_combo.currentIndexChanged.connect(
+            self._on_qwen3_model_changed
+        )
+        qwen3_layout.addWidget(QLabel(t("qwen3_model")), 0, 0)
+        qwen3_layout.addWidget(self._qwen3_model_combo, 0, 1)
+
+        self._qwen3_runtime_combo = QComboBox()
+        self._qwen3_runtime_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        for rt_key in QWEN3_RUNTIMES:
+            rt_label = (
+                t("qwen3_runtime_auto")
+                if rt_key == "auto"
+                else _QWEN3_RUNTIME_LABELS.get(rt_key, rt_key)
+            )
+            self._qwen3_runtime_combo.addItem(rt_label, rt_key)
+        self._qwen3_runtime_combo.currentIndexChanged.connect(self._auto_save)
+        qwen3_layout.addWidget(QLabel(t("qwen3_runtime")), 1, 0)
+        qwen3_layout.addWidget(self._qwen3_runtime_combo, 1, 1)
+
+        self._qwen3_server_url_edit = QLineEdit()
+        self._qwen3_server_url_edit.setPlaceholderText(QWEN3_DEFAULT_SERVER_URL)
+        self._qwen3_server_url_edit.editingFinished.connect(self._auto_save)
+        qwen3_layout.addWidget(QLabel(t("qwen3_server_url")), 2, 0)
+        qwen3_layout.addWidget(self._qwen3_server_url_edit, 2, 1)
+
+        self._qwen3_api_key_edit = QLineEdit()
+        self._qwen3_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._qwen3_api_key_edit.editingFinished.connect(self._auto_save)
+        qwen3_layout.addWidget(QLabel(t("qwen3_api_key")), 3, 0)
+        qwen3_layout.addWidget(self._qwen3_api_key_edit, 3, 1)
+
+        qwen3_dl_row = QHBoxLayout()
+        self._qwen3_dl_gguf_btn = QPushButton(t("qwen3_download_gguf"))
+        self._qwen3_dl_gguf_btn.clicked.connect(
+            lambda: self._download_qwen3("gguf")
+        )
+        self._qwen3_dl_hf_btn = QPushButton(t("qwen3_download_hf"))
+        self._qwen3_dl_hf_btn.clicked.connect(
+            lambda: self._download_qwen3("transformers")
+        )
+        qwen3_dl_row.addWidget(self._qwen3_dl_gguf_btn)
+        qwen3_dl_row.addWidget(self._qwen3_dl_hf_btn)
+        qwen3_layout.addLayout(qwen3_dl_row, 4, 0, 1, 2)
+
+        self._qwen3_status = QLabel("")
+        self._qwen3_status.setWordWrap(True)
+        self._qwen3_status.setStyleSheet("color: #888; font-size: 11px;")
+        qwen3_layout.addWidget(self._qwen3_status, 5, 0, 1, 2)
+
+        self._qwen3_hint_label = QLabel(t("qwen3_hint"))
+        self._qwen3_hint_label.setWordWrap(True)
+        self._qwen3_hint_label.setStyleSheet("color: #888; font-size: 11px;")
+        qwen3_layout.addWidget(self._qwen3_hint_label, 6, 0, 1, 2)
+        layout.addWidget(self._qwen3_group)
+
         # OpenAI-Compatible ASR API settings — only visible when engine is openai-asr
         self._openai_asr_group = QGroupBox(t("openai_asr_group"))
         openai_asr_layout = QGridLayout(self._openai_asr_group)
@@ -672,6 +786,7 @@ class ControlPanel(QWidget):
         self._on_engine_changed_whisper_vis(engine_idx)
         self._update_whisper_size_label()
         self._update_nemotron_cache_status()
+        self._update_qwen3_cache_status()
 
         mode_group = QGroupBox(t("group_vad_mode"))
         mode_layout = QVBoxLayout(mode_group)
@@ -1489,6 +1604,58 @@ class ControlPanel(QWidget):
             )
             self._nemotron_api_key_edit.blockSignals(False)
 
+        if hasattr(self, "_qwen3_model_combo"):
+            qwen3_model = normalize_qwen3_model_size(
+                s.get(
+                    "qwen3_model",
+                    asr_cfg.get("qwen3_model", DEFAULT_QWEN3_MODEL_SIZE),
+                )
+            )
+            m_idx = self._qwen3_model_combo.findData(qwen3_model)
+            self._qwen3_model_combo.blockSignals(True)
+            self._qwen3_model_combo.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+            self._qwen3_model_combo.blockSignals(False)
+
+        if hasattr(self, "_qwen3_runtime_combo"):
+            qwen3_runtime = s.get(
+                "qwen3_runtime", asr_cfg.get("qwen3_runtime", "auto")
+            )
+            if qwen3_runtime not in QWEN3_RUNTIMES:
+                qwen3_runtime = "auto"
+            rt_idx = self._qwen3_runtime_combo.findData(qwen3_runtime)
+            self._qwen3_runtime_combo.blockSignals(True)
+            self._qwen3_runtime_combo.setCurrentIndex(rt_idx if rt_idx >= 0 else 0)
+            self._qwen3_runtime_combo.blockSignals(False)
+
+        if hasattr(self, "_qwen3_server_url_edit"):
+            self._qwen3_server_url_edit.blockSignals(True)
+            self._qwen3_server_url_edit.setText(
+                str(
+                    s.get(
+                        "qwen3_server_url",
+                        asr_cfg.get("qwen3_server_url", QWEN3_DEFAULT_SERVER_URL),
+                    )
+                    or ""
+                )
+            )
+            self._qwen3_server_url_edit.blockSignals(False)
+
+        if hasattr(self, "_qwen3_api_key_edit"):
+            self._qwen3_api_key_edit.blockSignals(True)
+            self._qwen3_api_key_edit.setText(
+                str(
+                    s.get(
+                        "qwen3_api_key",
+                        asr_cfg.get("qwen3_api_key", ""),
+                    )
+                    or ""
+                )
+            )
+            self._qwen3_api_key_edit.blockSignals(False)
+
+        if hasattr(self, "_qwen3_status"):
+            self._update_qwen3_cache_status()
+
         if hasattr(self, "_openai_asr_preset_combo"):
             preset_id = s.get(
                 "openai_asr_preset", asr_cfg.get("openai_asr_preset", "groq")
@@ -1601,6 +1768,11 @@ class ControlPanel(QWidget):
             self._nemotron_group.setVisible(is_nemotron)
             if is_nemotron:
                 self._update_nemotron_cache_status()
+        if hasattr(self, "_qwen3_group"):
+            is_qwen3 = engine == "qwen3-asr"
+            self._qwen3_group.setVisible(is_qwen3)
+            if is_qwen3:
+                self._update_qwen3_cache_status()
         if hasattr(self, "_openai_asr_group"):
             self._openai_asr_group.setVisible(engine == "openai-asr")
         if hasattr(self, "_remote_group"):
@@ -1628,14 +1800,22 @@ class ControlPanel(QWidget):
             self._nemotron_status.setText("")
             self._nemotron_status.hide()
 
+    def _live_download_hub_and_proxy(self, default_hub: str = "hf") -> tuple[str, str]:
+        with self._settings_lock:
+            hub = self._current_settings.get("hub", default_hub)
+            proxy = self._current_settings.get("download_proxy", "system")
+        if hasattr(self, "_hub_combo"):
+            hub = "ms" if self._hub_combo.currentIndex() == 0 else "hf"
+        return hub, proxy
+
     def _download_nemotron(self, variant: str):
         if self._nemotron_dl_dlg is not None and self._nemotron_dl_dlg.isVisible():
             self._nemotron_dl_dlg.raise_()
             self._nemotron_dl_dlg.activateWindow()
             return
-        with self._settings_lock:
-            hub = self._current_settings.get("hub", "hf")
-            proxy = self._current_settings.get("download_proxy", "system")
+        if hasattr(self, "_save_timer"):
+            self._save_timer.stop()
+        hub, proxy = self._live_download_hub_and_proxy(default_hub="hf")
         if variant == "gguf":
             missing = [
                 {
@@ -1669,6 +1849,100 @@ class ControlPanel(QWidget):
             if hasattr(self, "_cache_list"):
                 self._refresh_cache()
             if self._selected_asr_engine() == "nemotron":
+                self._auto_save()
+
+    def _selected_qwen3_model(self) -> str:
+        if not hasattr(self, "_qwen3_model_combo"):
+            return DEFAULT_QWEN3_MODEL_SIZE
+        val = self._qwen3_model_combo.currentData()
+        return normalize_qwen3_model_size(str(val) if val else None)
+
+    def _on_qwen3_model_changed(self):
+        size = self._selected_qwen3_model()
+        with self._settings_lock:
+            self._current_settings["qwen3_model"] = size
+        self._update_qwen3_cache_status()
+        if self._qwen3_dl_dlg is not None and self._qwen3_dl_dlg.isVisible():
+            return
+        from model_manager import is_asr_cached
+
+        hub, _ = self._live_download_hub_and_proxy(default_hub="hf")
+        runtime = (
+            self._qwen3_runtime_combo.currentData()
+            if hasattr(self, "_qwen3_runtime_combo")
+            else "auto"
+        ) or "auto"
+        if is_asr_cached("qwen3-asr", (size, runtime), hub):
+            self._auto_save()
+
+    def _update_qwen3_cache_status(self):
+        if not hasattr(self, "_qwen3_status"):
+            return
+        size = self._selected_qwen3_model()
+        cached_parts = []
+        has_gguf = bool(get_qwen3_gguf_paths(size))
+        has_llama = bool(get_llama_server_path())
+        if has_gguf:
+            cached_parts.append("GGUF + llama-server" if has_llama else "GGUF")
+        if get_qwen3_hf_dir(size):
+            cached_parts.append("HF")
+        if get_qwen3_sherpa_dir(size):
+            cached_parts.append("sherpa-onnx")
+        if cached_parts:
+            self._qwen3_status.setText(
+                t("qwen3_cache_ready").format(variants=", ".join(cached_parts))
+            )
+            self._qwen3_status.setStyleSheet("color: #4a4; font-size: 11px;")
+        else:
+            self._qwen3_status.setText(t("qwen3_cache_missing"))
+            self._qwen3_status.setStyleSheet("color: #888; font-size: 11px;")
+        self._qwen3_status.show()
+
+    def _download_qwen3(self, variant: str):
+        if self._qwen3_dl_dlg is not None and self._qwen3_dl_dlg.isVisible():
+            self._qwen3_dl_dlg.raise_()
+            self._qwen3_dl_dlg.activateWindow()
+            return
+        if hasattr(self, "_save_timer"):
+            self._save_timer.stop()
+        size = self._selected_qwen3_model()
+        display = qwen3_display_name(size)
+        hub, proxy = self._live_download_hub_and_proxy(default_hub="hf")
+        if variant == "gguf":
+            missing = [
+                {
+                    "name": f"{display} (GGUF)",
+                    "type": "qwen3-gguf",
+                    "model_size": size,
+                    "variant": "gguf",
+                }
+            ]
+        else:
+            missing = [
+                {
+                    "name": f"{display} (HF)",
+                    "type": "qwen3-hf",
+                    "model_size": size,
+                    "variant": "transformers",
+                }
+            ]
+        dlg = ModelDownloadDialog(missing, hub=hub, proxy=proxy, parent=self)
+        self._qwen3_dl_dlg = dlg
+        self._qwen3_dl_gguf_btn.setEnabled(False)
+        self._qwen3_dl_hf_btn.setEnabled(False)
+        try:
+            result = dlg.exec()
+        finally:
+            self._qwen3_dl_dlg = None
+            if hasattr(self, "_qwen3_dl_gguf_btn"):
+                self._qwen3_dl_gguf_btn.setEnabled(True)
+            if hasattr(self, "_qwen3_dl_hf_btn"):
+                self._qwen3_dl_hf_btn.setEnabled(True)
+        self._update_qwen3_cache_status()
+        if result == QDialog.DialogCode.Accepted:
+            if hasattr(self, "_cache_list"):
+                self._refresh_cache()
+            if self._selected_asr_engine() == "qwen3-asr":
                 self._auto_save()
 
     def _detach_openai_asr_test_thread(self):
@@ -1866,9 +2140,9 @@ class ControlPanel(QWidget):
         size = self._selected_whisper_model()
         if size not in _WHISPER_SIZES:
             return
-        with self._settings_lock:
-            hub = self._current_settings.get("hub", "ms")
-            proxy = self._current_settings.get("download_proxy", "system")
+        if hasattr(self, "_save_timer"):
+            self._save_timer.stop()
+        hub, proxy = self._live_download_hub_and_proxy(default_hub="ms")
         if is_asr_cached("whisper", size, hub):
             return
         missing = get_missing_models("whisper", size, hub)
@@ -2163,6 +2437,24 @@ class ControlPanel(QWidget):
             if hasattr(self, "_nemotron_api_key_edit")
             else ""
         )
+        qwen3_model = self._selected_qwen3_model()
+        qwen3_runtime = (
+            str(self._qwen3_runtime_combo.currentData() or "auto")
+            if hasattr(self, "_qwen3_runtime_combo")
+            else "auto"
+        )
+        if qwen3_runtime not in QWEN3_RUNTIMES:
+            qwen3_runtime = "auto"
+        qwen3_server_url = (
+            self._qwen3_server_url_edit.text().strip() or QWEN3_DEFAULT_SERVER_URL
+            if hasattr(self, "_qwen3_server_url_edit")
+            else QWEN3_DEFAULT_SERVER_URL
+        )
+        qwen3_api_key = (
+            self._qwen3_api_key_edit.text().strip()
+            if hasattr(self, "_qwen3_api_key_edit")
+            else ""
+        )
         openai_asr_preset = (
             str(self._openai_asr_preset_combo.currentData() or "custom")
             if hasattr(self, "_openai_asr_preset_combo")
@@ -2226,6 +2518,10 @@ class ControlPanel(QWidget):
             self._current_settings["nemotron_chunk_ms"] = nemotron_chunk_ms
             self._current_settings["nemotron_server_url"] = nemotron_server_url
             self._current_settings["nemotron_api_key"] = nemotron_api_key
+            self._current_settings["qwen3_model"] = qwen3_model
+            self._current_settings["qwen3_runtime"] = qwen3_runtime
+            self._current_settings["qwen3_server_url"] = qwen3_server_url
+            self._current_settings["qwen3_api_key"] = qwen3_api_key
             self._current_settings["openai_asr_preset"] = openai_asr_preset
             self._current_settings["openai_asr_api_base"] = openai_asr_api_base
             self._current_settings["openai_asr_api_key"] = openai_asr_api_key
@@ -2257,6 +2553,7 @@ class ControlPanel(QWidget):
                 "models",
                 "system_prompt",
                 "nemotron_api_key",
+                "qwen3_api_key",
                 "openai_asr_api_key",
             )
         }

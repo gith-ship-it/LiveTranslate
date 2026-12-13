@@ -2,22 +2,17 @@
 
 from __future__ import annotations
 
-import ctypes
 import gc
 import inspect
 import logging
 import os
 import re
 import shutil
-import signal
-import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
-import httpx
 import numpy as np
 
 from asr_audio_utils import (
@@ -25,6 +20,18 @@ from asr_audio_utils import (
     iso_to_nemotron_locale,
     normalize_iso_language,
     strip_nemotron_lang_tag,
+)
+from asr_process_utils import (
+    allocate_free_port as _allocate_free_port,
+    attach_windows_kill_on_close_job as _attach_windows_kill_on_close_job,
+    close_windows_handle as _close_windows_handle,
+    is_loopback_url as _is_loopback_url,
+    make_linux_pdeathsig_preexec as _make_linux_pdeathsig_preexec,
+    make_probe_client as _make_probe_client,  # noqa: F401
+    normalize_openai_server_url as _shared_normalize_openai_server_url,
+    probe_server_health as _probe_server_health,
+    server_health_bases as _server_health_bases,  # noqa: F401
+    terminate_process as _terminate_process,
 )
 from translator import LANGUAGE_DISPLAY, make_openai_client
 
@@ -246,199 +253,21 @@ def _find_sherpa_dir(model_path: str | None = None, chunk_ms: int = 560) -> str 
     return None
 
 
-def _is_loopback_url(url: str) -> bool:
-    if not url:
-        return True
-    try:
-        host = (urlsplit(url.strip()).hostname or "").lower()
-    except ValueError:
-        return False
-    return host in ("", "127.0.0.1", "localhost", "::1")
-
-
 def _normalize_openai_server_url(server_url: str) -> str:
-    url = (server_url or "").strip().rstrip("/")
-    if not url:
-        return "http://127.0.0.1:8080/v1"
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return url
-    path = parsed.path or ""
-    if path.lower().endswith("/audio/transcriptions"):
-        path = path[: -len("/audio/transcriptions")].rstrip("/")
-    if not path or path == "/":
-        path = "/v1"
-    return urlunsplit((parsed.scheme, parsed.netloc, path, "", "")).rstrip("/")
-
-
-def _server_health_bases(server_url: str) -> list[str]:
-    base = (server_url or "").strip().rstrip("/")
-    if not base:
-        return []
-    parsed = urlsplit(base)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return []
-    origin = f"{parsed.scheme}://{parsed.netloc}"
-    bases: list[str] = []
-    if base.endswith("/v1"):
-        bases.append(base[:-3].rstrip("/"))
-    if origin not in bases:
-        bases.append(origin)
-    if base not in bases:
-        bases.append(base)
-    return [b for b in bases if b]
-
-
-def _make_probe_client(proxy: str = "none", timeout: float = 2.0) -> httpx.Client:
-    t = httpx.Timeout(timeout, connect=min(float(timeout), 2.0))
-    if proxy == "system":
-        return httpx.Client(timeout=t)
-    if proxy in ("none", "", None):
-        return httpx.Client(timeout=t, trust_env=False)
-    return httpx.Client(timeout=t, proxy=proxy)
+    return _shared_normalize_openai_server_url(
+        server_url, default_url="http://127.0.0.1:8080/v1"
+    )
 
 
 def _probe_nemo_speech_server(
     server_url: str, proxy: str = "none", timeout: float = 2.0
 ) -> bool:
-    bases = _server_health_bases(server_url)
-    if not bases:
-        return False
-    client = _make_probe_client(proxy=proxy, timeout=timeout)
-    try:
-        for base in bases:
-            for endpoint in ("/ready", "/health"):
-                try:
-                    resp = client.get(f"{base}{endpoint}")
-                    if resp.status_code == 200:
-                        return True
-                except Exception:
-                    continue
-    finally:
-        try:
-            client.close()
-        except Exception:
-            pass
-    return False
-
-
-def _allocate_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _attach_windows_kill_on_close_job(proc: subprocess.Popen):
-    """Bind a child process to a Win32 Job Object with KILL_ON_JOB_CLOSE.
-
-    When the parent ASR worker process exits or is killed via TerminateProcess(),
-    Windows closes the job handle and automatically reaps nemo-speech.exe so it
-    cannot linger as an orphan holding GPU VRAM.
-    """
-    if os.name != "nt" or proc is None:
-        return None
-    proc_handle = getattr(proc, "_handle", None)
-    if not proc_handle:
-        return None
-    try:
-        from ctypes import wintypes
-
-        kernel32 = ctypes.windll.kernel32
-        job = kernel32.CreateJobObjectW(None, None)
-        if not job:
-            return None
-
-        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_int64),
-                ("PerJobUserTimeLimit", ctypes.c_int64),
-                ("LimitFlags", wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class _IO_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("ReadOperationCount", ctypes.c_uint64),
-                ("WriteOperationCount", ctypes.c_uint64),
-                ("OtherOperationCount", ctypes.c_uint64),
-                ("ReadTransferCount", ctypes.c_uint64),
-                ("WriteTransferCount", ctypes.c_uint64),
-                ("OtherTransferCount", ctypes.c_uint64),
-            ]
-
-        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-                ("IoInfo", _IO_COUNTERS),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
-
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
-        info.BasicLimitInformation.LimitFlags = 0x2000
-        # JobObjectExtendedLimitInformation = 9
-        ok = kernel32.SetInformationJobObject(
-            job, 9, ctypes.byref(info), ctypes.sizeof(info)
-        )
-        if not ok or not kernel32.AssignProcessToJobObject(job, int(proc_handle)):
-            kernel32.CloseHandle(job)
-            return None
-        return job
-    except Exception:
-        log.debug("Failed to attach Windows Job Object to nemo-speech", exc_info=True)
-        return None
-
-
-def _close_windows_handle(handle) -> None:
-    if os.name != "nt" or not handle:
-        return
-    try:
-        ctypes.windll.kernel32.CloseHandle(handle)
-    except Exception:
-        pass
-
-
-def _make_linux_pdeathsig_preexec():
-    if not sys.platform.startswith("linux"):
-        return None
-
-    def _set_pdeathsig():
-        try:
-            libc = ctypes.CDLL("libc.so.6")
-            # PR_SET_PDEATHSIG = 1
-            libc.prctl(1, signal.SIGTERM)
-        except Exception:
-            pass
-
-    return _set_pdeathsig
-
-
-def _terminate_process(proc: subprocess.Popen | None) -> None:
-    if proc is None:
-        return
-    try:
-        if proc.poll() is not None:
-            return
-        proc.terminate()
-        try:
-            proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
-    except Exception:
-        log.debug("Failed terminating managed nemo-speech process", exc_info=True)
+    return _probe_server_health(
+        server_url,
+        proxy=proxy,
+        timeout=timeout,
+        paths=("/ready", "/health"),
+    )
 
 
 def _to_mono_float32(audio: np.ndarray) -> np.ndarray:
@@ -662,13 +491,13 @@ class NemotronASREngine:
         log.info(f"Starting managed nemo-speech server on 127.0.0.1:{port} ({gguf_path})")
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._server_proc = proc
-        self._job_handle = _attach_windows_kill_on_close_job(proc)
 
         base_url = f"http://127.0.0.1:{port}"
         api_base = f"{base_url}/v1"
         deadline = time.monotonic() + _SERVER_STARTUP_TIMEOUT
         ready = False
         try:
+            self._job_handle = _attach_windows_kill_on_close_job(proc)
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     raise RuntimeError(

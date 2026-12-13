@@ -26,6 +26,7 @@ Works with any system audio, including videos, livestreams, and voice chat, with
   - `faster-whisper` (`tiny`, `base`, `small`, `medium`, `large-v3`, and `large-v3-turbo`)
   - `Anime-Whisper` (`litagin/anime-whisper`, tuned for Japanese anime and galgame speech)
   - `NVIDIA Nemotron 3.5 ASR Streaming 0.6B` (`nemo-speech` GGUF, `transformers`, or `sherpa-onnx` runtimes)
+  - `Qwen3-ASR` (`0.6B` / `1.7B`, 30 languages + 22 Chinese dialects incl. Taiwanese Mandarin and Cantonese, resilient to BGM and code-switching; runs via pinned `llama-server` GGUF Q8_0 Vulkan `b11985`, native `transformers>=5.13.0` `-hf` weights, or optional `sherpa-onnx`)
   - Direct OpenAI-compatible ASR API (`/v1/audio/transcriptions` presets for OpenAI, Groq, SiliconFlow, local `NeMo-Speech.cpp`, `whisper.cpp` / `speaches`, and custom endpoints)
   - Remote Whisper (`asr_server.py` over HTTP, see [REMOTE_ASR.md](REMOTE_ASR.md))
 - **Traditional Chinese (`zh-TW`) support**: `zh-TW` (`繁體中文`) is a first-class target language separate from Simplified Chinese (`zh`), so Mandarin speech can be translated directly to Traditional Chinese. Taiwan, Hong Kong, and Macao Windows 11 locales default to HuggingFace, `zh-TW`, and `Microsoft JhengHei`.
@@ -58,13 +59,14 @@ On Windows 11 with an 8 GB GPU such as an **RTX 5060 Ti 8GB**, choose an engine 
 | `Fun-ASR-MLT-Nano-2512` | Japanese and multilingual (recommended) | FunASR + Qwen3-0.6B (`bf16`/`fp16`) | ~2.5-3.5 GB |
 | `SenseVoiceSmall` | Lowest local latency, CJK/EN | FunASR local GPU/CPU | ~1 GB |
 | `NVIDIA Nemotron 3.5 ASR Streaming 0.6B` | Streaming multilingual ASR (80-1120 ms chunks) | `nemo-speech` (GGUF Q8_0), `transformers>=5.13.0`, or `sherpa-onnx` (INT8) | ~1-2 GB |
+| `Qwen3-ASR` (`0.6B` / `1.7B`) | 30 languages + 22 Chinese dialects (Taiwanese Mandarin, Cantonese), BGM & code-switching | `llama-server` (GGUF Q8_0 Vulkan `b11985`), `transformers>=5.13.0` (`-hf`), or `sherpa-onnx` | ~1.8 GB (`0.6B`) / ~3.2 GB (`1.7B`) |
 | `faster-whisper` (`large-v3-turbo` / `medium`) | General multilingual ASR | CTranslate2 (`int8_float16` or `float16`) | ~2-3 GB (`int8_float16`), ~3-4 GB (`float16`) |
 | `Anime-Whisper` | Japanese anime and galgame | HuggingFace Transformers | ~3 GB |
 | Direct OpenAI-Compatible ASR API | Cloud or local `/v1/audio/transcriptions` | OpenAI, Groq, SiliconFlow, local `NeMo-Speech.cpp` / `whisper.cpp` | 0 GB local VRAM in LiveTranslate |
 | Remote Whisper | Offloading ASR to another GPU host | HTTP client to `asr_server.py` | 0 GB local VRAM |
 
 **RTX 5060 Ti 8GB VRAM tips**:
-- Leave headroom for games, video decoders, or OBS by using `Fun-ASR-MLT-Nano-2512`, `SenseVoiceSmall`, `Nemotron 3.5 ASR`, or `faster-whisper` (`large-v3-turbo` or `medium`) with compute type `int8_float16`.
+- Leave headroom for games, video decoders, or OBS by using `Fun-ASR-MLT-Nano-2512`, `SenseVoiceSmall`, `Nemotron 3.5 ASR`, `Qwen3-ASR` (`0.6B` ~1.8 GB or `1.7B` ~3.2 GB via pinned Vulkan `llama-server` `b11985` GGUF Q8_0 with zero extra pip packages), or `faster-whisper` (`large-v3-turbo` or `medium`) with compute type `int8_float16`.
 - Avoid loading a large local LLM on the same 8 GB GPU while running local GPU ASR. Use an API translator or offload ASR via Direct OpenAI-Compatible ASR API (for example, Groq `whisper-large-v3-turbo` or SiliconFlow `SenseVoiceSmall`).
 
 ## Quick start
@@ -150,13 +152,15 @@ main.py                  Entry point, pipeline orchestration, Qt UI wiring
 ├── text_segmentation.py yasbd-lib sentence splitting, echo dedup, noise filter
 ├── asr_client.py        Main-process ASR worker manager (Pipe IPC, timeouts)
 ├── asr_worker.py        Subprocess ASR host (CUDA/ONNX isolation)
-├── asr_audio_utils.py   PCM16 WAV encoding, RMS gate, Nemotron locale/tag utils
+├── asr_audio_utils.py   PCM16 WAV encoding, RMS gate, Nemotron & Qwen3-ASR tag/lang utils
+├── asr_process_utils.py Shared managed-server lifecycle (ephemeral port, health probe, Win32 Job Object)
 ├── asr_engine.py        faster-whisper backend (including large-v3-turbo)
 ├── asr_funasr.py        Unified FunASR model selector
 ├── asr_sensevoice.py    SenseVoiceSmall backend
 ├── asr_funasr_nano.py   Fun-ASR-Nano / Fun-ASR-MLT-Nano backend
 ├── asr_anime_whisper.py Anime-Whisper backend (ja anime/galgame)
 ├── asr_nemotron.py      NVIDIA Nemotron 3.5 ASR Streaming 0.6B adapter
+├── asr_qwen3.py         Qwen3-ASR (0.6B / 1.7B) multi-runtime adapter (llama-server / transformers / sherpa-onnx)
 ├── asr_openai.py        Direct OpenAI-compatible ASR client & presets
 ├── asr_remote.py        Remote Whisper client (-> asr_server.py, see REMOTE_ASR.md)
 ├── translator.py        OpenAI-compatible client, presets, connection test, streaming
@@ -176,6 +180,8 @@ main.py                  Entry point, pipeline orchestration, Qt UI wiring
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper) — Whisper inference via CTranslate2
 - [FunASR](https://github.com/modelscope/FunASR) — SenseVoice, Fun-ASR-Nano, and Fun-ASR-MLT-Nano
 - [NVIDIA Nemotron 3.5 ASR Streaming](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) — Streaming multilingual RNNT ASR
+- [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf) — Multilingual and Chinese-dialect speech recognition (0.6B / 1.7B)
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) — Local Vulkan GGUF inference runtime (`llama-server`)
 - [Anime-Whisper](https://huggingface.co/litagin/anime-whisper) — Japanese anime and galgame ASR
 - [Silero VAD](https://github.com/snakers4/silero-vad) — Voice activity detection
 

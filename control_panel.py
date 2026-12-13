@@ -59,6 +59,7 @@ from model_manager import (
     format_size,
     get_cache_entries,
     get_llama_server_path,
+    get_nemo_speech_path,
     get_nemotron_gguf_path,
     get_nemotron_hf_dir,
     get_nemotron_sherpa_dir,
@@ -1785,7 +1786,8 @@ class ControlPanel(QWidget):
             return
         cached_parts = []
         if get_nemotron_gguf_path():
-            cached_parts.append("GGUF")
+            has_nemo = bool(get_nemo_speech_path())
+            cached_parts.append("GGUF + nemo-speech" if has_nemo else "GGUF")
         if get_nemotron_hf_dir():
             cached_parts.append("HF")
         if get_nemotron_sherpa_dir():
@@ -1849,6 +1851,7 @@ class ControlPanel(QWidget):
             if hasattr(self, "_cache_list"):
                 self._refresh_cache()
             if self._selected_asr_engine() == "nemotron":
+                self._force_asr_retry = True
                 self._auto_save()
 
     def _selected_qwen3_model(self) -> str:
@@ -1943,6 +1946,7 @@ class ControlPanel(QWidget):
             if hasattr(self, "_cache_list"):
                 self._refresh_cache()
             if self._selected_asr_engine() == "qwen3-asr":
+                self._force_asr_retry = True
                 self._auto_save()
 
     def _detach_openai_asr_test_thread(self):
@@ -2545,6 +2549,8 @@ class ControlPanel(QWidget):
             if style is not None:
                 self._current_settings["style"] = style
             snapshot = dict(self._current_settings)
+            force_asr_retry = bool(getattr(self, "_force_asr_retry", False))
+            self._force_asr_retry = False
         safe = {
             k: v
             for k, v in snapshot.items()
@@ -2558,6 +2564,8 @@ class ControlPanel(QWidget):
             )
         }
         log.info(f"Settings applied: {safe}")
+        if force_asr_retry:
+            snapshot["_force_asr_retry"] = True
         self.settings_changed.emit(snapshot)
 
     def set_target_language(self, lang: str):

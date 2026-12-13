@@ -1158,3 +1158,192 @@ class TestPreReleaseAdversarialRegressions:
         assert 'def closeEvent(self, event):' in panel_src
         # Portable build excludes tests and .github
         assert '"tests"' in release_ps1 and '".github"' in release_ps1
+
+    def test_download_nemo_speech_sha256_zip_slip_and_windows_cache_gate(
+        self, monkeypatch, tmp_path
+    ):
+        import hashlib
+        import io
+        import os
+        import shutil
+        import zipfile
+
+        monkeypatch.setattr(model_manager, "MODELS_DIR", tmp_path)
+        assert model_manager.NEMO_SPEECH_RELEASE_TAG == "v0.3.1"
+        assert (
+            model_manager.NEMO_SPEECH_WIN_VULKAN_URL
+            == "https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.1/"
+            "nemo-speech-0.3.1-windows-x86_64-vulkan.zip"
+        )
+        assert len(model_manager.NEMO_SPEECH_WIN_VULKAN_SHA256) == 64
+
+        def _make_zip(entries):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                for name, data in entries:
+                    zf.writestr(name, data)
+            return buf.getvalue()
+
+        # 1. Tampered zip rejected by SHA-256
+        bad_zip = _make_zip([("bin/nemo-speech.exe", b"bad")])
+        monkeypatch.setattr(
+            model_manager,
+            "_download_url_to_file",
+            lambda url, dest, **kw: dest.write_bytes(bad_zip),
+        )
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+            model_manager.download_nemo_speech(proxy="none")
+
+        # 2. Zip-slip entry rejected even if SHA-256 matches
+        evil_zip = _make_zip([("../evil.exe", b"MZ-evil")])
+        monkeypatch.setattr(
+            model_manager,
+            "NEMO_SPEECH_WIN_VULKAN_SHA256",
+            hashlib.sha256(evil_zip).hexdigest(),
+        )
+        monkeypatch.setattr(
+            model_manager,
+            "_download_url_to_file",
+            lambda url, dest, **kw: dest.write_bytes(evil_zip),
+        )
+        with pytest.raises(RuntimeError, match="Zip-slip"):
+            model_manager.download_nemo_speech(proxy="none")
+
+        # 3. Valid SHA-256 extracts bin/nemo-speech.exe into MODELS_DIR/nemo-speech
+        good_zip = _make_zip(
+            [("nemo-speech-0.3.1/bin/nemo-speech.exe", b"MZ-nemo-speech")]
+        )
+        good_sha = hashlib.sha256(good_zip).hexdigest()
+        monkeypatch.setattr(model_manager, "NEMO_SPEECH_WIN_VULKAN_SHA256", good_sha)
+        monkeypatch.setattr(
+            model_manager,
+            "_download_url_to_file",
+            lambda url, dest, **kw: dest.write_bytes(good_zip),
+        )
+        monkeypatch.setattr(model_manager.os, "name", "nt")
+        monkeypatch.setattr(shutil, "which", lambda name: None)
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
+
+        # GGUF alone without nemo-speech.exe is NOT cached on Windows
+        gguf_dir = tmp_path / "nemotron"
+        gguf_dir.mkdir(parents=True)
+        (gguf_dir / model_manager.NEMOTRON_GGUF_FILENAME).write_bytes(b"g" * 2048)
+        assert model_manager.is_asr_cached("nemotron", "nemo-speech", "hf") is False
+        assert model_manager.is_asr_cached("nemotron", "auto", "hf") is False
+
+        # get_missing_models surfaces only the 22.5 MB runtime when GGUF already exists
+        missing = [
+            m
+            for m in model_manager.get_missing_models("nemotron", "auto", "hf")
+            if m["type"] == "nemotron"
+        ]
+        assert len(missing) == 1
+        assert "NeMo-Speech.cpp" in missing[0]["name"]
+        assert missing[0]["estimated_bytes"] == 22_500_000
+
+        # download_nemotron(variant="gguf") reuses cached GGUF and fetches nemo-speech.exe
+        exe_downloads = []
+        real_download_nemo = model_manager.download_nemo_speech
+
+        def _wrapped_download_nemo(**kw):
+            exe = real_download_nemo(**kw)
+            exe_downloads.append(exe)
+            return exe
+
+        monkeypatch.setattr(model_manager, "download_nemo_speech", _wrapped_download_nemo)
+        gguf_result = model_manager.download_nemotron(variant="gguf", proxy="none")
+        assert gguf_result.endswith(model_manager.NEMOTRON_GGUF_FILENAME)
+        assert len(exe_downloads) == 1
+        exe = exe_downloads[0]
+        assert os.path.isfile(exe) and os.path.basename(exe) == "nemo-speech.exe"
+        assert model_manager.is_asr_cached("nemotron", "nemo-speech", "hf") is True
+        assert model_manager.is_asr_cached("nemotron", "auto", "hf") is True
+
+        # Cache listing & deletion by key "nemo-speech"
+        names = {name for name, _ in model_manager.get_cache_entries()}
+        assert "NeMo-Speech.cpp Runtime (v0.3.1)" in names
+        assert model_manager.delete_cached_model("nemo-speech") is True
+        assert model_manager.get_nemo_speech_path() is None
+
+    def test_nemo_speech_resolves_served_model_id_and_cpu_gpu_flag(
+        self, monkeypatch, tmp_path
+    ):
+        fake_oai = MagicMock()
+        fake_oai.models.list.return_value = SimpleNamespace(
+            data=[
+                SimpleNamespace(id="magpie-tts", capability="speech"),
+                SimpleNamespace(
+                    id="nemotron-3.5-asr-streaming-0.6b.q8_0",
+                    capability="transcription",
+                ),
+            ]
+        )
+        fake_oai.audio.transcriptions.create.return_value = SimpleNamespace(
+            text="hello", language="en"
+        )
+        monkeypatch.setattr(asr_nemotron, "make_openai_client", lambda *a, **kw: fake_oai)
+        monkeypatch.setattr(
+            asr_nemotron,
+            "_probe_nemo_speech_server",
+            lambda url, **kw: ":18765" in url,
+        )
+        monkeypatch.setattr(
+            asr_nemotron, "_find_nemo_speech_executable", lambda: "/usr/bin/nemo-speech"
+        )
+        monkeypatch.setattr(asr_nemotron, "_allocate_free_port", lambda: 18765)
+        monkeypatch.setattr(
+            asr_nemotron, "_attach_windows_kill_on_close_job", lambda proc: None
+        )
+
+        spawned_cmds = []
+
+        class _FakeProc:
+            pid = 12345
+            returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self.returncode = -9
+
+        def fake_popen(cmd, **kw):
+            spawned_cmds.append(list(cmd))
+            return _FakeProc()
+
+        monkeypatch.setattr(asr_nemotron.subprocess, "Popen", fake_popen)
+
+        gguf = tmp_path / "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
+        gguf.write_bytes(b"g" * 16)
+        eng = asr_nemotron.NemotronASREngine(
+            model_path=str(gguf),
+            device="cpu",
+            language="en",
+            runtime="nemo-speech",
+        )
+        assert spawned_cmds and "--asr.backend.gpu" in spawned_cmds[0]
+        idx = spawned_cmds[0].index("--asr.backend.gpu")
+        assert spawned_cmds[0][idx + 1] == "-1"
+        assert "--device" not in spawned_cmds[0]
+
+        res = eng.transcribe(np.ones(1600, dtype=np.float32), language="en")
+        assert res["text"] == "hello"
+        assert (
+            fake_oai.audio.transcriptions.create.call_args.kwargs["model"]
+            == "nemotron-3.5-asr-streaming-0.6b.q8_0"
+        )
+        eng.close()
+
+    def test_main_suppresses_repeated_failed_asr_signature_unless_forced(self):
+        main_src = (ROOT / "main.py").read_text(encoding="utf-8")
+        panel_src = (ROOT / "control_panel.py").read_text(encoding="utf-8")
+        assert "self._last_failed_asr_signature = None" in main_src
+        assert "self._last_failed_asr_signature = signature" in main_src
+        assert 'force_retry = bool(settings.get("_force_asr_retry"))' in main_src
+        assert "self._force_asr_retry = True" in panel_src

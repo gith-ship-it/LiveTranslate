@@ -86,10 +86,30 @@ def _get_cache_dir() -> Path:
 
 
 def _find_nemo_speech_executable() -> str | None:
+    try:
+        import model_manager
+
+        fn = getattr(model_manager, "get_nemo_speech_path", None)
+        if callable(fn):
+            found = fn()
+            if found and Path(found).is_file():
+                return str(found)
+    except Exception:
+        pass
+
     for name in ("nemo-speech", "nemo-speech.exe"):
         found = shutil.which(name)
         if found:
             return found
+
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            win_default = (
+                Path(local_app) / "Programs" / "NeMoSpeech" / "bin" / "nemo-speech.exe"
+            )
+            if win_default.is_file():
+                return str(win_default)
 
     base = _get_cache_dir() / "nemo-speech"
     if base.is_dir():
@@ -102,6 +122,10 @@ def _find_nemo_speech_executable() -> str | None:
             candidate = base / rel
             if candidate.is_file():
                 return str(candidate)
+        for name in ("nemo-speech.exe", "nemo-speech"):
+            matches = sorted(p for p in base.rglob(name) if p.is_file())
+            if matches:
+                return str(matches[0])
     return None
 
 
@@ -296,6 +320,40 @@ def _get_field(obj, name: str, default=None):
     return getattr(obj, name, default)
 
 
+def _resolve_nemo_speech_model_id(
+    client, fallback: str = NEMOTRON_MODEL_ID
+) -> str:
+    """Query GET /v1/models on nemo-speech to pick the active transcription model id.
+
+    NeMo-Speech.cpp v0.3.1 rejects unknown `model` values with HTTP 404
+    `unknown_model`, so using the served id from `/v1/models` (or the loaded
+    GGUF basename as fallback) ensures `/v1/audio/transcriptions` always matches.
+    """
+    try:
+        resp = client.models.list()
+    except Exception:
+        return fallback
+
+    items = _get_field(resp, "data", None)
+    if items is None and isinstance(resp, (list, tuple)):
+        items = resp
+    if not isinstance(items, (list, tuple)):
+        return fallback
+
+    first_id: str | None = None
+    for item in items:
+        model_id = _get_field(item, "id", None)
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        model_id = model_id.strip()
+        if first_id is None:
+            first_id = model_id
+        cap = _get_field(item, "capability", None)
+        if isinstance(cap, str) and cap.strip().lower() == "transcription":
+            return model_id
+    return first_id or fallback
+
+
 class NemotronASREngine:
     """Multi-runtime ASR engine for NVIDIA Nemotron 3.5 ASR Streaming 0.6B."""
 
@@ -332,6 +390,7 @@ class NemotronASREngine:
         self._job_handle = None
         self._openai_client = None
         self._active_server_url: str | None = None
+        self._nemo_speech_model_id: str = NEMOTRON_MODEL_ID
         self._model = None
         self._processor = None
         self._torch_device: str | None = None
@@ -461,8 +520,14 @@ class NemotronASREngine:
             proxy=effective_proxy,
             timeout=self.timeout,
         )
+        self._nemo_speech_model_id = _resolve_nemo_speech_model_id(
+            self._openai_client, fallback=NEMOTRON_MODEL_ID
+        )
         self.active_runtime = "nemo-speech"
-        log.info(f"Nemotron attached to nemo-speech server: {api_base}")
+        log.info(
+            f"Nemotron attached to nemo-speech server: {api_base} "
+            f"(model={self._nemo_speech_model_id})"
+        )
 
     def _spawn_nemo_speech(self, exe_path: str, gguf_path: str) -> None:
         port = _allocate_free_port()
@@ -477,6 +542,8 @@ class NemotronASREngine:
             str(port),
             "--no-ui",
         ]
+        if str(getattr(self, "device", "cuda") or "cuda").strip().lower().startswith("cpu"):
+            cmd.extend(["--asr.backend.gpu", "-1"])
         popen_kwargs: dict = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
@@ -520,6 +587,10 @@ class NemotronASREngine:
                 "",
                 proxy="none",
                 timeout=self.timeout,
+            )
+            self._nemo_speech_model_id = _resolve_nemo_speech_model_id(
+                self._openai_client,
+                fallback=os.path.basename(gguf_path) or NEMOTRON_MODEL_ID,
             )
             self.active_runtime = "nemo-speech"
             log.info(f"Managed nemo-speech server ready: {api_base} (pid={proc.pid})")
@@ -681,7 +752,8 @@ class NemotronASREngine:
             raise RuntimeError("Nemotron nemo-speech client is closed")
         wav_bytes = encode_wav_pcm16(arr, sample_rate=_SAMPLE_RATE)
         req_kwargs: dict = {
-            "model": NEMOTRON_MODEL_ID,
+            "model": getattr(self, "_nemo_speech_model_id", None)
+            or NEMOTRON_MODEL_ID,
             "file": ("audio.wav", wav_bytes, "audio/wav"),
             "response_format": "json",
         }

@@ -82,6 +82,15 @@ _NEMOTRON_SHERPA_REQUIRED_FILES = (
     "tokens.txt",
 )
 
+NEMO_SPEECH_RELEASE_TAG = "v0.3.1"
+NEMO_SPEECH_WIN_VULKAN_URL = (
+    "https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.3.1/"
+    "nemo-speech-0.3.1-windows-x86_64-vulkan.zip"
+)
+NEMO_SPEECH_WIN_VULKAN_SHA256 = (
+    "3427c6c73003fbb68faa6ff1c0a71adabf22a1814688da6bde05ed8a144a91ea"
+)
+
 LLAMA_CPP_RELEASE_TAG = "b11985"
 LLAMA_CPP_WIN_VULKAN_URL = (
     "https://github.com/ggml-org/llama.cpp/releases/download/b11985/"
@@ -887,13 +896,13 @@ def _is_valid_nemotron_sherpa_dir(model_dir: Path) -> bool:
 
 def get_nemotron_gguf_path(min_bytes: int = 1) -> str | None:
     """Return cached path to nemotron-3.5-asr-streaming-0.6b.q8_0.gguf, or None."""
-    direct = Path(MODELS_DIR) / "nemotron" / NEMOTRON_GGUF_FILENAME
+    direct = _models_dir() / "nemotron" / NEMOTRON_GGUF_FILENAME
     if _is_valid_file(direct, min_bytes=min_bytes):
         return str(direct)
 
     org, name = NEMOTRON_MODEL_ID.split("/", 1)
     snap_root = (
-        Path(MODELS_DIR)
+        _models_dir()
         / "huggingface"
         / "hub"
         / f"models--{org}--{name}"
@@ -921,7 +930,7 @@ def get_nemotron_hf_dir(min_bytes: int = 1) -> str | None:
     """Return validated HuggingFace snapshot dir for Nemotron 3.5 ASR, or None."""
     org, name = NEMOTRON_MODEL_ID.split("/", 1)
     snap_root = (
-        Path(MODELS_DIR)
+        _models_dir()
         / "huggingface"
         / "hub"
         / f"models--{org}--{name}"
@@ -946,7 +955,7 @@ def get_nemotron_hf_dir(min_bytes: int = 1) -> str | None:
 
 def get_nemotron_sherpa_dir(chunk_ms: int = 560) -> str | None:
     """Return cached sherpa-onnx Nemotron 3.5 model dir, preferring matching chunk_ms."""
-    nemotron_root = Path(MODELS_DIR) / "nemotron"
+    nemotron_root = _models_dir() / "nemotron"
     if not nemotron_root.is_dir():
         return None
     try:
@@ -1009,6 +1018,44 @@ def _find_llama_server_in_dir(root: Path) -> Path | None:
                 candidate = rel_dir / name
                 if _is_valid_file(candidate, min_bytes=1):
                     return candidate
+    return None
+
+
+def _find_nemo_speech_in_dir(root: Path) -> Path | None:
+    if not root.is_dir():
+        return None
+    names = ("nemo-speech.exe", "nemo-speech") if os.name == "nt" else ("nemo-speech", "nemo-speech.exe")
+    for base in (root, root / "bin"):
+        for name in names:
+            cand = base / name
+            if cand.is_file():
+                return cand
+    try:
+        for name in names:
+            matches = sorted(p for p in root.rglob(name) if p.is_file())
+            if matches:
+                return matches[0]
+    except OSError:
+        pass
+    return None
+
+
+def get_nemo_speech_path() -> str | None:
+    """Return cached or installed nemo-speech executable path, or None."""
+    nemo_dir = _models_dir() / "nemo-speech"
+    found = _find_nemo_speech_in_dir(nemo_dir)
+    if found is not None:
+        return str(found)
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            win_default = Path(local_app) / "Programs" / "NeMoSpeech" / "bin" / "nemo-speech.exe"
+            if win_default.is_file():
+                return str(win_default)
+    for name in ("nemo-speech", "nemo-speech.exe"):
+        on_path = shutil.which(name)
+        if on_path:
+            return on_path
     return None
 
 
@@ -1266,14 +1313,17 @@ def is_asr_cached(engine_type, model_size="medium", hub="ms") -> bool:
         norm_variant = (
             str(model_size).strip().lower() if model_size is not None else ""
         )
+        has_gguf = bool(get_nemotron_gguf_path())
+        if has_gguf and os.name == "nt":
+            has_gguf = bool(get_nemo_speech_path())
         if norm_variant in ("transformers", "hf"):
             return bool(get_nemotron_hf_dir())
         if norm_variant in ("gguf", "nemo-speech"):
-            return bool(get_nemotron_gguf_path())
+            return has_gguf
         if norm_variant == "sherpa-onnx":
             return bool(get_nemotron_sherpa_dir())
         return bool(
-            get_nemotron_gguf_path()
+            has_gguf
             or get_nemotron_hf_dir()
             or get_nemotron_sherpa_dir()
         )
@@ -1345,6 +1395,19 @@ def get_missing_models(engine, model_size, hub) -> list:
             key = "nemotron-hf"
             display = "Nemotron 3.5 ASR (HF)"
             estimated_bytes = _MODEL_SIZE_BYTES.get("nemotron-hf", 2_500_000_000)
+        elif engine == "nemotron":
+            key = "nemotron"
+            has_gguf = bool(get_nemotron_gguf_path())
+            needs_runtime = os.name == "nt" and get_nemo_speech_path() is None
+            if has_gguf and needs_runtime:
+                display = f"NeMo-Speech.cpp Runtime ({NEMO_SPEECH_RELEASE_TAG})"
+                estimated_bytes = 22_500_000
+            elif needs_runtime:
+                display = "Nemotron 3.5 ASR (GGUF + Runtime)"
+                estimated_bytes = _MODEL_SIZE_BYTES.get("nemotron", 742_000_000) + 22_500_000
+            else:
+                display = ASR_DISPLAY_NAMES.get(engine, engine)
+                estimated_bytes = _MODEL_SIZE_BYTES.get(key, 0)
         elif engine == "qwen3-asr":
             size, variant = _parse_qwen3_spec(model_size)
             profile = QWEN3_MODEL_PROFILES[size]
@@ -1651,32 +1714,43 @@ def download_nemotron(
     if hub == "ms":
         log.info("Nemotron 3.5 ASR is hosted on HuggingFace; using HuggingFace hub")
 
-    resolved = str(Path(MODELS_DIR).resolve())
+    models_root = _models_dir().resolve()
+    resolved = str(models_root)
     hf_cache = os.path.join(resolved, "huggingface", "hub")
-    nemotron_dir = Path(resolved) / "nemotron"
+    nemotron_dir = models_root / "nemotron"
+
+    if mode == "gguf":
+        existing_gguf = get_nemotron_gguf_path()
+        if existing_gguf:
+            downloaded = existing_gguf
+            log.info(f"Reusing cached Nemotron GGUF: {downloaded}")
+        else:
+            with _proxy_env(proxy):
+                from huggingface_hub import hf_hub_download
+
+                nemotron_dir.mkdir(parents=True, exist_ok=True)
+                log.info(
+                    f"Downloading {NEMOTRON_MODEL_ID}/{NEMOTRON_GGUF_FILENAME} from HuggingFace..."
+                )
+                _notify_progress(
+                    progress_cb, f"Downloading {NEMOTRON_GGUF_FILENAME}...", 0.0
+                )
+                downloaded = hf_hub_download(
+                    repo_id=NEMOTRON_MODEL_ID,
+                    filename=NEMOTRON_GGUF_FILENAME,
+                    local_dir=str(nemotron_dir),
+                )
+                log.info(f"Nemotron GGUF downloaded: {downloaded}")
+
+        if os.name == "nt" and get_nemo_speech_path() is None:
+            download_nemo_speech(proxy=proxy, progress_cb=progress_cb)
+
+        _notify_progress(
+            progress_cb, f"Downloaded {NEMOTRON_GGUF_FILENAME}", 1.0
+        )
+        return str(downloaded)
 
     with _proxy_env(proxy):
-        if mode == "gguf":
-            from huggingface_hub import hf_hub_download
-
-            nemotron_dir.mkdir(parents=True, exist_ok=True)
-            log.info(
-                f"Downloading {NEMOTRON_MODEL_ID}/{NEMOTRON_GGUF_FILENAME} from HuggingFace..."
-            )
-            _notify_progress(
-                progress_cb, f"Downloading {NEMOTRON_GGUF_FILENAME}...", 0.0
-            )
-            downloaded = hf_hub_download(
-                repo_id=NEMOTRON_MODEL_ID,
-                filename=NEMOTRON_GGUF_FILENAME,
-                local_dir=str(nemotron_dir),
-            )
-            _notify_progress(
-                progress_cb, f"Downloaded {NEMOTRON_GGUF_FILENAME}", 1.0
-            )
-            log.info(f"Nemotron GGUF downloaded: {downloaded}")
-            return str(downloaded)
-
         from huggingface_hub import snapshot_download
 
         log.info(f"Downloading {NEMOTRON_MODEL_ID} (Transformers) from HuggingFace...")
@@ -1796,6 +1870,102 @@ def _download_url_to_file(
                 if total_bytes > 0 and callable(progress_cb):
                     frac = min(0.85, (downloaded / total_bytes) * 0.85)
                     _notify_progress(progress_cb, label, frac)
+
+
+def download_nemo_speech(proxy: str = "system", progress_cb=None) -> str:
+    """Download, SHA-256 verify, and safely extract pinned NeMo-Speech.cpp Vulkan runtime."""
+    models_root = _models_dir().resolve()
+    nemo_dir = models_root / "nemo-speech"
+    nemo_dir.mkdir(parents=True, exist_ok=True)
+
+    token = uuid.uuid4().hex[:8]
+    tmp_zip = nemo_dir / f"nemo-speech-{NEMO_SPEECH_RELEASE_TAG}-{token}.zip.tmp"
+    staging_dir = models_root / f".nemo-speech-staging-{token}"
+    backup_dir = models_root / f".nemo-speech-backup-{token}"
+
+    try:
+        label = f"Downloading NeMo-Speech.cpp {NEMO_SPEECH_RELEASE_TAG}..."
+        log.info(f"{label} ({NEMO_SPEECH_WIN_VULKAN_URL})")
+        _notify_progress(progress_cb, label, 0.0)
+        with _proxy_env(proxy):
+            _download_url_to_file(
+                NEMO_SPEECH_WIN_VULKAN_URL,
+                tmp_zip,
+                progress_cb=progress_cb,
+                label=label,
+            )
+
+        _notify_progress(progress_cb, "Verifying NeMo-Speech.cpp SHA-256...", 0.88)
+        expected_sha = NEMO_SPEECH_WIN_VULKAN_SHA256.strip().lower()
+        actual_sha = _sha256_file(tmp_zip).lower()
+        if actual_sha != expected_sha:
+            tmp_zip.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"SHA-256 mismatch for NeMo-Speech.cpp {NEMO_SPEECH_RELEASE_TAG}: "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
+
+        _notify_progress(progress_cb, "Extracting NeMo-Speech.cpp runtime...", 0.92)
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        _safe_extract_zip(tmp_zip, staging_dir)
+
+        staged_entries = list(staging_dir.iterdir())
+        source_root = (
+            staged_entries[0]
+            if len(staged_entries) == 1 and staged_entries[0].is_dir()
+            else staging_dir
+        )
+        if _find_nemo_speech_in_dir(source_root) is None:
+            raise RuntimeError(
+                f"Downloaded NeMo-Speech.cpp {NEMO_SPEECH_RELEASE_TAG} archive "
+                "does not contain nemo-speech executable"
+            )
+
+        tmp_zip.unlink(missing_ok=True)
+
+        moved_backup = False
+        try:
+            if nemo_dir.exists():
+                os.replace(nemo_dir, backup_dir)
+                moved_backup = True
+            os.replace(source_root, nemo_dir)
+        except Exception:
+            if moved_backup and backup_dir.exists() and not nemo_dir.exists():
+                try:
+                    os.replace(backup_dir, nemo_dir)
+                except OSError:
+                    log.warning(
+                        "Failed to restore previous nemo-speech directory",
+                        exc_info=True,
+                    )
+            raise
+        else:
+            if moved_backup and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+
+        exe_path = get_nemo_speech_path()
+        if exe_path is None:
+            raise RuntimeError(
+                f"nemo-speech executable not found after extracting {NEMO_SPEECH_RELEASE_TAG}"
+            )
+        _notify_progress(
+            progress_cb, f"Installed NeMo-Speech.cpp {NEMO_SPEECH_RELEASE_TAG}", 1.0
+        )
+        log.info(f"NeMo-Speech.cpp {NEMO_SPEECH_RELEASE_TAG} installed: {exe_path}")
+        return exe_path
+    finally:
+        try:
+            tmp_zip.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        if nemo_dir.is_dir():
+            try:
+                if not any(nemo_dir.iterdir()):
+                    nemo_dir.rmdir()
+            except OSError:
+                pass
 
 
 def download_llama_server(proxy: str = "system", progress_cb=None) -> str:
@@ -2230,6 +2400,12 @@ def get_cache_entries():
     if llama_dir.is_dir() and _dir_has_non_meta_content(llama_dir):
         entries.append((f"llama.cpp Runtime ({LLAMA_CPP_RELEASE_TAG})", llama_dir))
 
+    nemo_dir = models_dir / "nemo-speech"
+    if nemo_dir.is_dir() and _dir_has_non_meta_content(nemo_dir):
+        entries.append(
+            (f"NeMo-Speech.cpp Runtime ({NEMO_SPEECH_RELEASE_TAG})", nemo_dir)
+        )
+
     for size in _WHISPER_SIZES:
         hf_path = hf_base / _whisper_hf_dir_name(size)
         if hf_path.exists() and is_asr_cached("whisper", size, "hf"):
@@ -2363,6 +2539,10 @@ def _matches_cache_delete_key(key: str, name_low: str) -> bool:
         return True
     if key in ("llama-cpp", "llama.cpp", "llama-server") and name_low.startswith(
         "llama.cpp"
+    ):
+        return True
+    if key in ("nemo-speech", "nemo-speech.cpp") and name_low.startswith(
+        "nemo-speech.cpp"
     ):
         return True
     if key == "anime-whisper" and name_low.startswith("anime-whisper"):

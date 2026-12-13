@@ -438,6 +438,7 @@ class LiveTranslateApp(QObject):
         self._memory_warning_rss_signal.connect(self._dispatch_memory_warning_callback)
 
         self._asr_count = 0
+        self._last_failed_asr_signature = None
         self._translate_count = 0
         self._total_prompt_tokens = 0
         self._total_completion_tokens = 0
@@ -599,13 +600,30 @@ class LiveTranslateApp(QObject):
                 if self._panel is not None
                 else dict(settings)
             )
-            self._switch_asr_engine(
-                effective_settings.get(
-                    "asr_engine",
-                    self._asr_type or self._config["asr"].get("asr_engine", "funasr"),
-                ),
-                settings=effective_settings,
+            force_retry = bool(settings.get("_force_asr_retry"))
+            target_engine = effective_settings.get(
+                "asr_engine",
+                self._asr_type or self._config["asr"].get("asr_engine", "funasr"),
             )
+            preview_cfg = self._build_asr_config(
+                target_engine, settings=effective_settings
+            )
+            preview_sig = self._asr_signature_for_config(preview_cfg)
+            if (
+                not force_retry
+                and self._last_failed_asr_signature is not None
+                and preview_sig == self._last_failed_asr_signature
+            ):
+                log.debug(
+                    f"Skipping repeated ASR switch for previously failed signature: {preview_sig}"
+                )
+            else:
+                if force_retry:
+                    self._last_failed_asr_signature = None
+                self._switch_asr_engine(
+                    target_engine,
+                    settings=effective_settings,
+                )
 
     def _mark_asr_unavailable(self, reason: str, client=None):
         with self._asr_lock:
@@ -1439,6 +1457,7 @@ class LiveTranslateApp(QObject):
             if not _activate_asr(loaded_client, target_state):
                 _safe_shutdown(loaded_client)
                 return
+            self._last_failed_asr_signature = None
             if self._overlay:
                 self._overlay.update_asr_device(
                     f"{display_name} [{target_state['device_label']}]"
@@ -1450,6 +1469,7 @@ class LiveTranslateApp(QObject):
             if not _activate_asr(restored_client, old_state):
                 _safe_shutdown(restored_client)
                 return
+            self._last_failed_asr_signature = signature
             restored_name = old_state.get("display_name") or old_state.get("type")
             if self._overlay:
                 self._overlay.update_asr_device(
@@ -1476,6 +1496,7 @@ class LiveTranslateApp(QObject):
             if self._asr_generation != switch_gen:
                 return
 
+        self._last_failed_asr_signature = signature
         error = load_error[0] or "unknown error"
         if restore_error[0]:
             error = (

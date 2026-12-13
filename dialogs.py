@@ -861,15 +861,24 @@ class ModelDownloadDialog(QDialog):
                 elif m["type"] == "nemotron":
                     variant = m.get("variant", "gguf")
                     download_nemotron(
-                        variant=variant, hub=self._hub, proxy=self._proxy
+                        variant=variant,
+                        hub=self._hub,
+                        proxy=self._proxy,
+                        progress_cb=progress_cb,
                     )
                 elif m["type"] == "nemotron-gguf":
                     download_nemotron(
-                        variant="gguf", hub=self._hub, proxy=self._proxy
+                        variant="gguf",
+                        hub=self._hub,
+                        proxy=self._proxy,
+                        progress_cb=progress_cb,
                     )
                 elif m["type"] in ("nemotron-hf", "nemotron-transformers"):
                     download_nemotron(
-                        variant="transformers", hub=self._hub, proxy=self._proxy
+                        variant="transformers",
+                        hub=self._hub,
+                        proxy=self._proxy,
+                        progress_cb=progress_cb,
                     )
                 elif m["type"] == "qwen3-gguf":
                     model_size = model_manager.normalize_qwen3_model_size(
